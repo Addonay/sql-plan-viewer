@@ -1,0 +1,38 @@
+name: Record demo
+
+# Records docs/demo.gif and screenshots, and pushes them to the demo-assets
+# branch so they can be reviewed before being copied into main.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: Record
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          node scripts/record-demo.mjs "$RUNNER_TEMP/demo"
+      - name: Push to demo-assets
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan demo-assets
+          git rm -rq --cached .
+          mkdir -p assets
+          cp -r "$RUNNER_TEMP/demo/." assets/
+          git add assets
+          git commit -qm "Demo recording for ${GITHUB_SHA::7}"
+          git push -f origin demo-assets
