@@ -21,6 +21,9 @@ let db: DatabaseName = 'northwind';
 let guided = 0;
 let mode: Mode | null = 'slow';
 let current: Outcome | null = null;
+/** SQL that the shown guided run executed; replayed on a fresh database before the
+ * next query of your own, so the database matches the plan on screen. */
+let pending: string | null = null;
 const cache = new Map<number, Record<Mode, Outcome>>();
 
 const editor = new Editor($('editor'), () => {
@@ -75,6 +78,7 @@ for (const [b, p] of pops) {
   $(b).addEventListener('click', (ev) => {
     ev.stopPropagation();
     const open = $(p).hidden;
+    if (open && p === 'schema-pop') ensureState();
     closePops(p);
     $(p).hidden = !open;
     $(b).setAttribute('aria-expanded', String(open));
@@ -151,7 +155,6 @@ function renderExamplesMenu(): void {
 }
 
 function renderSchema(): void {
-  $('schema-btn').classList.toggle('stale', staleTables().length > 0);
   if (!catalog) return;
   const tables = catalog.tables
     .map((t) => {
@@ -183,14 +186,11 @@ function renderSchema(): void {
   });
 }
 
-function staleTables(): string[] {
-  return (catalog?.tables ?? []).filter((t) => t.analyzed && t.statsRows !== t.rows).map((t) => t.name);
-}
-
 // ---------- engine ----------
 
 function loadDb(name: DatabaseName): void {
   db = name;
+  pending = null;
   catalog = engine.loadSample(name);
   renderDbMenu();
   renderSchema();
@@ -198,6 +198,14 @@ function loadDb(name: DatabaseName): void {
 
 function switchDb(name: DatabaseName): void {
   if (name !== db) loadDb(name);
+}
+
+function ensureState(): void {
+  if (pending === null) return;
+  const sql = pending;
+  loadDb(db);
+  engine.exec(sql);
+  refreshCatalog();
 }
 
 function refreshCatalog(): void {
@@ -216,7 +224,6 @@ function outcomes(i: number): Record<Mode, Outcome> {
   if (!o) {
     o = { slow: runFresh(GUIDED[i].slow), fixed: runFresh(GUIDED[i].fixed) };
     cache.set(i, o);
-    loadDb(db);
   }
   return o;
 }
@@ -242,6 +249,7 @@ function showGuided(i: number, m: Mode): void {
   switchDb(g.db);
   editor.value = g[m];
   const o = outcomes(guided);
+  pending = g[m];
   show(o[m]);
   renderMode();
   renderGuided();
@@ -319,8 +327,10 @@ function run(): void {
   if (mode) {
     // A guided query: show the cached run, which used a fresh database.
     show(outcomes(guided)[mode]);
+    pending = GUIDED[guided][mode];
     return;
   }
+  ensureState();
   const out = engine.exec(sql);
   refreshCatalog();
   show(out);

@@ -59,6 +59,10 @@ async function settle() {
 
 await shot('bad-join-order-slow', 4);
 await page.screenshot({ path: join(out, 'screenshot.png') });
+await page.click('#schema-btn');
+await page.waitForTimeout(300);
+await shot('schema-stale', 2, false);
+await page.keyboard.press('Escape');
 await page.click('#mode [data-mode="fixed"]');
 await settle();
 await shot('bad-join-order-fixed', 4);
@@ -89,6 +93,14 @@ await page.click('#db-btn');
 await page.waitForTimeout(200);
 await shot('database-menu', 2, false);
 await page.keyboard.press('Escape');
+await page.click('#examples-btn');
+await page.click('[data-more="1"]');
+await settle();
+await shot('more-query', 2, false);
+await page.fill('#editor textarea', 'SELECT nope FROM customers;');
+await page.click('#run');
+await settle();
+await shot('error', 2, false);
 await page.setViewportSize({ width: 820, height: 1100 });
 await page.waitForTimeout(400);
 await shot('narrow', 1, false);
