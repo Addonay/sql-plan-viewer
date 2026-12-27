@@ -5,6 +5,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const val = @import("value.zig");
 const planner = @import("planner.zig");
+const catalog = @import("catalog.zig");
 const Value = val.Value;
 const Expr = ast.Expr;
 const Node = planner.Node;
@@ -14,6 +15,7 @@ pub const Error = error{ OutOfMemory, WorkBudgetExceeded, EvalError };
 /// Queries stop after this many row touches so a bad plan can't freeze the tab.
 pub const DEFAULT_WORK_BUDGET: u64 = 10_000_000;
 const PROBE: u64 = @intFromFloat(planner.INDEX_PROBE_COST);
+const FETCH: u64 = @intFromFloat(planner.INDEX_FETCH_COST);
 const HASH_BUILD: u64 = @intFromFloat(planner.HASH_BUILD_COST);
 
 // ------------------------------------------------------------ expressions
@@ -22,7 +24,7 @@ pub fn eval(arena: std.mem.Allocator, e: *const Expr, row: []const Value) Error!
     switch (e.*) {
         .literal => |v| return v,
         .slot => |s| return row[s],
-        .ref, .column => return error.EvalError,
+        .ref, .column, .exists => return error.EvalError,
         .unary => |u| {
             const v = try eval(arena, u.e, row);
             return switch (u.op) {
@@ -168,6 +170,28 @@ fn evalFunc(arena: std.mem.Allocator, name: []const u8, args: []const *Expr, row
         const r = @round(x * m) / m;
         return .{ .float = r };
     }
+    if (eq(u8, name, "STRFTIME")) {
+        // strftime(format, 'YYYY-MM-DD...'): %Y, %m and %d of an ISO date.
+        if (args.len < 2) return error.EvalError;
+        const fmt_s = try toText(arena, a0);
+        const d = try eval(arena, args[1], row);
+        if (d != .text or d.text.len < 10) return .null;
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < fmt_s.len) : (i += 1) {
+            if (fmt_s[i] == '%' and i + 1 < fmt_s.len) {
+                i += 1;
+                switch (fmt_s[i]) {
+                    'Y' => try out.appendSlice(arena, d.text[0..4]),
+                    'm' => try out.appendSlice(arena, d.text[5..7]),
+                    'd' => try out.appendSlice(arena, d.text[8..10]),
+                    '%' => try out.append(arena, '%'),
+                    else => return .null,
+                }
+            } else try out.append(arena, fmt_s[i]);
+        }
+        return .{ .text = out.items };
+    }
     if (eq(u8, name, "SUBSTR") or eq(u8, name, "SUBSTRING")) {
         if (a0 == .null or args.len < 2) return .null;
         const s = try toText(arena, a0);
@@ -216,7 +240,7 @@ const Op = struct {
     done: bool = false,
 
     pos: usize = 0,
-    cand: []const u32 = &.{},
+    cand: []const catalog.Entry = &.{},
     cur: ?[]Value = null,
     rows: std.ArrayList([]Value) = .empty,
     build_keys: std.ArrayList([]Value) = .empty,
@@ -257,7 +281,7 @@ pub const Executor = struct {
         op.* = .{ .node = node };
         if (node.left) |l| op.left = try x.build(l);
         // The inner side of an index nested loop is driven by its parent, not pulled.
-        if (node.right) |r| if (node.kind != .index_nl_join) {
+        if (node.right) |r| if (node.kind != .index_nl_join and !(node.kind == .semi_join and node.semi_mode == .index)) {
             op.right = try x.build(r);
         };
         return op;
@@ -315,13 +339,14 @@ pub const Executor = struct {
                     op.opened = true;
                     n.loops += 1;
                     try x.charge(n, PROBE);
-                    op.cand = t.indexOn(n.index_col).?.lookup(n.index_key);
+                    const ix = t.indexOn(n.index_col).?;
+                    op.cand = if (n.is_range) ix.range(n.range_lo, n.range_hi) else ix.lookup(n.index_key);
                 }
                 while (op.pos < op.cand.len) {
-                    const row = t.rows.items[op.cand[op.pos]];
+                    const row = t.rows.items[op.cand[op.pos].row];
                     op.pos += 1;
-                    try x.charge(n, 1);
-                    if (!val.eql(row[n.index_col], n.index_key, false)) continue;
+                    try x.charge(n, FETCH);
+                    if (!n.is_range and !val.eql(row[n.index_col], n.index_key, false)) continue;
                     if (try passes(x.arena, n.filters, row)) return emit(n, row);
                 }
                 op.done = true;
@@ -396,9 +421,9 @@ pub const Executor = struct {
                 }
                 while (true) {
                     while (op.pos < op.cand.len) {
-                        const row = t.rows.items[op.cand[op.pos]];
+                        const row = t.rows.items[op.cand[op.pos].row];
                         op.pos += 1;
-                        try x.charge(inner, 1);
+                        try x.charge(inner, FETCH);
                         inner.ran = true;
                         if (!val.eql(row[n.index_col], op.probe_keys[0], false)) continue;
                         if (!try passes(x.arena, inner.filters, row)) continue;
@@ -418,6 +443,7 @@ pub const Executor = struct {
                     op.pos = 0;
                 }
             },
+            .semi_join => return x.nextSemi(op),
             .filter => {
                 while (try x.next(op.left.?)) |r| {
                     try x.charge(n, 1);
@@ -504,6 +530,82 @@ pub const Executor = struct {
                 op.pos += 1;
                 return emit(n, r);
             },
+        }
+    }
+
+    /// EXISTS / NOT EXISTS: emit each left row once if it has (or lacks) a match.
+    fn nextSemi(x: *Executor, op: *Op) Error!?[]Value {
+        const n = op.node;
+        if (!op.opened) {
+            op.opened = true;
+            n.loops += 1;
+            switch (n.semi_mode) {
+                .nested => while (try x.next(op.right.?)) |r| try op.rows.append(x.arena, r),
+                .hash => while (try x.next(op.right.?)) |r| {
+                    try x.charge(n, HASH_BUILD);
+                    const ks = try x.evalKeys(n.right_keys, r);
+                    if (keysHaveNull(ks)) continue;
+                    const id: u32 = @intCast(op.rows.items.len);
+                    try op.rows.append(x.arena, r);
+                    try op.build_keys.append(x.arena, ks);
+                    const gop = try op.heads.getOrPut(x.arena, val.hashRow(ks));
+                    try op.chain.append(x.arena, if (gop.found_existing) gop.value_ptr.* else NONE);
+                    gop.value_ptr.* = id;
+                },
+                .index => {},
+            }
+        }
+        while (true) {
+            const l = try x.next(op.left.?) orelse {
+                op.done = true;
+                return null;
+            };
+            var found = false;
+            switch (n.semi_mode) {
+                .nested => {
+                    for (op.rows.items) |r| {
+                        try x.charge(n, 1);
+                        if (try x.tryJoin(op, l, r) != null) {
+                            found = true;
+                            break;
+                        }
+                    }
+                },
+                .hash => {
+                    try x.charge(n, 1);
+                    const ks = try x.evalKeys(n.left_keys, l);
+                    if (!keysHaveNull(ks)) {
+                        var c = op.heads.get(val.hashRow(ks)) orelse NONE;
+                        while (c != NONE) : (c = op.chain.items[c]) {
+                            try x.charge(n, 1);
+                            if (!keysEql(ks, op.build_keys.items[c])) continue;
+                            if (try x.tryJoin(op, l, op.rows.items[c]) != null) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .index => {
+                    const inner = n.right.?;
+                    inner.ran = true;
+                    const t = x.rels[n.rel].table;
+                    const k = try eval(x.arena, n.probe_key.?, l);
+                    inner.loops += 1;
+                    try x.charge(inner, PROBE);
+                    for (t.indexOn(n.index_col).?.lookup(k)) |entry| {
+                        const row = t.rows.items[entry.row];
+                        try x.charge(inner, FETCH);
+                        if (!try passes(x.arena, inner.filters, row)) continue;
+                        if (try x.tryJoin(op, l, row) != null) {
+                            inner.actual_rows += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                },
+            }
+            if (found != n.anti) return emit(n, l);
         }
     }
 

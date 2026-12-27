@@ -18,6 +18,7 @@ pub const Engine = struct {
     cat: catalog.Catalog,
     settings: planner.Settings = .{},
     work_budget: u64 = exec.DEFAULT_WORK_BUDGET,
+    result_rows: usize = MAX_RESULT_ROWS,
     out: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Engine {
@@ -242,6 +243,13 @@ pub const Engine = struct {
                         return false;
                     };
                 }
+                if (std.ascii.eqlIgnoreCase(name, "result_rows")) {
+                    matched = true;
+                    e.result_rows = std.fmt.parseInt(usize, st.value, 10) catch {
+                        try writeError(w, "set", "result_rows must be a whole number");
+                        return false;
+                    };
+                }
                 if (!matched) {
                     try writeError(w, "set", try std.fmt.allocPrint(arena, "unknown setting '{s}' (try join_reorder, enable_hashjoin, enable_nestloop, enable_indexscan, extended_stats)", .{name}));
                     return false;
@@ -285,7 +293,7 @@ pub const Engine = struct {
                 };
                 const row = r orelse break;
                 row_count += 1;
-                if (rows.items.len < MAX_RESULT_ROWS) try rows.append(arena, row);
+                if (rows.items.len < e.result_rows) try rows.append(arena, row);
             }
             _ = exec.finishTotals(plan.root);
         }
@@ -367,7 +375,23 @@ pub const Engine = struct {
 
     fn writeNode(w: *json.Writer, n: *planner.Node) !void {
         try w.beginObject();
-        try w.field("op", n.kind.label());
+        try w.field("op", if (n.label.len > 0) n.label else n.kind.label());
+        try w.field("method", switch (n.kind) {
+            .hash_join => "hash",
+            .nested_loop => "nested loop",
+            .index_nl_join => "index",
+            .semi_join => switch (n.semi_mode) {
+                .hash => "hash",
+                .index => "index",
+                .nested => "nested loop",
+            },
+            .index_scan => if (n.is_range) "range" else "equality",
+            else => "",
+        });
+        try w.field("table", switch (n.kind) {
+            .seq_scan, .index_scan => n.table_name,
+            else => "",
+        });
         try w.field("detail", n.detail);
         try w.field("filter", n.filter_text);
         try w.field("estRows", n.est_rows);

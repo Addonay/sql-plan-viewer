@@ -42,12 +42,13 @@ export fn rowtrace_catalog() void {
     setResult(get().catalogJson());
 }
 
-/// Drops every table and resets settings, then loads the sample shop database.
-export fn rowtrace_load_sample() void {
+/// Drops every table and resets settings, then loads a demo database:
+/// 0 = northwind.db, 1 = hospital.db.
+export fn rowtrace_load_sample(which: u32) void {
     const e = get();
     e.deinit();
     engine = Engine.init(gpa);
-    sample.load(&engine, .{}) catch |err| {
+    sample.load(&engine, if (which == 1) .hospital else .northwind, .{}) catch |err| {
         setResult(err);
         return;
     };

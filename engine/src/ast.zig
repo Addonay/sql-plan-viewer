@@ -86,6 +86,8 @@ pub const Expr = union(enum) {
     in_list: struct { e: *Expr, items: []*Expr, negated: bool },
     like: struct { e: *Expr, pattern: *Expr, negated: bool },
     func: struct { name: []const u8, args: []*Expr, star: bool },
+    /// EXISTS (SELECT ...) in WHERE; NOT EXISTS is a `not` around it.
+    exists: *Select,
 
     pub fn aggKind(e: *const Expr) ?AggKind {
         if (e.* != .func) return null;
@@ -126,6 +128,7 @@ pub fn exprEql(a: *const Expr, b: *const Expr) bool {
             for (f.args, b.func.args) |p, q| if (!exprEql(p, q)) break :blk false;
             break :blk true;
         },
+        .exists => |x| x == b.exists,
     };
 }
 
@@ -150,7 +153,12 @@ pub const SelectItem = union(enum) {
     star: ?[]const u8,
 };
 
-pub const FromItem = struct { table: []const u8, alias: []const u8 };
+pub const FromItem = struct {
+    table: []const u8,
+    alias: []const u8,
+    /// JOIN ... USING (columns): equal to the same column of an earlier table.
+    using: [][]const u8 = &.{},
+};
 
 pub const OrderItem = struct { e: *Expr, desc: bool };
 

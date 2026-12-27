@@ -5,38 +5,83 @@ const val = @import("value.zig");
 const Value = val.Value;
 const ast = @import("ast.zig");
 
-pub const HISTOGRAM_BUCKETS = 20;
-pub const MAX_MCV = 10;
+pub const HISTOGRAM_BUCKETS = 100;
+/// Columns with at most this many distinct values keep all of them as common values.
+pub const MAX_MCV = 25;
+/// Otherwise, up to this many clearly-more-common-than-average values are kept.
+pub const MAX_COMMON = 10;
 
 pub const Column = struct {
     name: []const u8,
     ty: ast.ColType,
 };
 
-/// Equality index: value hash -> row ids. Lookups re-check equality.
-pub const HashIndex = struct {
+pub const Entry = struct { v: Value, row: u32 };
+pub const Bound = struct { v: Value, inclusive: bool };
+
+/// Ordered index: (value, row) pairs kept sorted, so it answers both equality and
+/// range lookups with a binary search. Inserts append and mark it unsorted; it is
+/// re-sorted on the next lookup, which keeps bulk loads fast.
+pub const Index = struct {
     name: []const u8,
     col: u16,
-    map: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    sorted: bool = true,
 
-    pub fn insert(ix: *HashIndex, gpa: std.mem.Allocator, v: Value, row: u32) !void {
+    fn entryLess(_: void, a: Entry, b: Entry) bool {
+        const o = val.orderCompare(a.v, b.v);
+        if (o != .eq) return o == .lt;
+        return a.row < b.row;
+    }
+
+    pub fn insert(ix: *Index, gpa: std.mem.Allocator, v: Value, row: u32) !void {
         if (v == .null) return;
-        const gop = try ix.map.getOrPut(gpa, val.hash(v));
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(gpa, row);
+        if (ix.sorted and ix.entries.items.len > 0) {
+            const last = ix.entries.items[ix.entries.items.len - 1];
+            if (entryLess({}, .{ .v = v, .row = row }, last)) ix.sorted = false;
+        }
+        try ix.entries.append(gpa, .{ .v = v, .row = row });
     }
 
-    /// Candidate rows for `v`; the caller checks equality.
-    pub fn lookup(ix: *const HashIndex, v: Value) []const u32 {
+    fn ensureSorted(ix: *Index) void {
+        if (ix.sorted) return;
+        std.mem.sort(Entry, ix.entries.items, {}, entryLess);
+        ix.sorted = true;
+    }
+
+    /// First position whose value is >= v (or > v when `strict`).
+    fn lowerBound(ix: *Index, v: Value, strict: bool) usize {
+        var lo: usize = 0;
+        var hi: usize = ix.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const o = val.orderCompare(ix.entries.items[mid].v, v);
+            const go_right = if (strict) o != .gt else o == .lt;
+            if (go_right) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Rows whose value equals `v`.
+    pub fn lookup(ix: *Index, v: Value) []const Entry {
         if (v == .null) return &.{};
-        const list = ix.map.getPtr(val.hash(v)) orelse return &.{};
-        return list.items;
+        ix.ensureSorted();
+        const a = ix.lowerBound(v, false);
+        const b = ix.lowerBound(v, true);
+        return ix.entries.items[a..b];
     }
 
-    pub fn deinit(ix: *HashIndex, gpa: std.mem.Allocator) void {
-        var it = ix.map.valueIterator();
-        while (it.next()) |l| l.deinit(gpa);
-        ix.map.deinit(gpa);
+    /// Rows with a value between the bounds (either may be open).
+    pub fn range(ix: *Index, lo: ?Bound, hi: ?Bound) []const Entry {
+        ix.ensureSorted();
+        const a = if (lo) |l| ix.lowerBound(l.v, !l.inclusive) else 0;
+        const b = if (hi) |h| ix.lowerBound(h.v, h.inclusive) else ix.entries.items.len;
+        if (b <= a) return &.{};
+        return ix.entries.items[a..b];
+    }
+
+    pub fn deinit(ix: *Index, gpa: std.mem.Allocator) void {
+        ix.entries.deinit(gpa);
         gpa.free(ix.name);
     }
 };
@@ -49,6 +94,8 @@ pub const ColStats = struct {
     min: ?f64 = null,
     max: ?f64 = null,
     hist: []f64 = &.{},
+    /// Equi-depth bounds for text columns, compared as text.
+    text_hist: []Value = &.{},
     /// Most common values and the fraction of rows holding each.
     mcv: []Value = &.{},
     mcv_freq: []f64 = &.{},
@@ -62,7 +109,7 @@ pub const Table = struct {
     name: []const u8,
     columns: []Column,
     rows: std.ArrayList([]Value) = .empty,
-    indexes: std.ArrayList(HashIndex) = .empty,
+    indexes: std.ArrayList(Index) = .empty,
     stats: ?[]ColStats = null,
     stats_rows: f64 = 0,
     /// Columns covered by CREATE STATISTICS and the dependencies found among them.
@@ -74,7 +121,7 @@ pub const Table = struct {
         return null;
     }
 
-    pub fn indexOn(t: *Table, col: u16) ?*HashIndex {
+    pub fn indexOn(t: *Table, col: u16) ?*Index {
         for (t.indexes.items) |*ix| if (ix.col == col) return ix;
         return null;
     }
@@ -97,7 +144,7 @@ pub const Table = struct {
     }
 
     pub fn addIndex(t: *Table, gpa: std.mem.Allocator, name: []const u8, col: u16) !void {
-        var ix: HashIndex = .{ .name = try gpa.dupe(u8, name), .col = col };
+        var ix: Index = .{ .name = try gpa.dupe(u8, name), .col = col };
         for (t.rows.items, 0..) |row, i| try ix.insert(gpa, row[col], @intCast(i));
         try t.indexes.append(gpa, ix);
     }
@@ -106,6 +153,8 @@ pub const Table = struct {
         if (t.stats) |cols| {
             for (cols) |cs| {
                 gpa.free(cs.hist);
+                for (cs.text_hist) |v| if (v == .text) gpa.free(v.text);
+                gpa.free(cs.text_hist);
                 for (cs.mcv) |v| if (v == .text) gpa.free(v.text);
                 gpa.free(cs.mcv);
                 gpa.free(cs.mcv_freq);
@@ -175,22 +224,27 @@ pub const Table = struct {
             // Most common values: those clearly more frequent than average.
             const non_null: f64 = nf - @as(f64, @floatFromInt(nulls));
             if (cs.ndv > 0 and cs.ndv < non_null) {
-                const Entry = struct { count: u32, row: u32 };
-                var entries: std.ArrayList(Entry) = .empty;
+                const CountEntry = struct { count: u32, row: u32 };
+                var entries: std.ArrayList(CountEntry) = .empty;
                 defer entries.deinit(gpa);
                 var it = counts.valueIterator();
                 while (it.next()) |e| try entries.append(gpa, .{ .count = e.count, .row = e.row });
-                std.mem.sort(Entry, entries.items, {}, struct {
-                    fn lt(_: void, a: Entry, b: Entry) bool {
+                std.mem.sort(CountEntry, entries.items, {}, struct {
+                    fn lt(_: void, a: CountEntry, b: CountEntry) bool {
                         if (a.count != b.count) return a.count > b.count;
                         return a.row < b.row;
                     }
                 }.lt);
                 const avg = non_null / cs.ndv;
                 var k: usize = 0;
-                while (k < entries.items.len and k < MAX_MCV) : (k += 1) {
-                    const c: f64 = @floatFromInt(entries.items[k].count);
-                    if (c < avg * 1.25 or c < 2) break;
+                if (entries.items.len <= MAX_MCV) {
+                    // Few distinct values: keep them all, so every equality is exact.
+                    k = entries.items.len;
+                } else {
+                    while (k < entries.items.len and k < MAX_COMMON) : (k += 1) {
+                        const c: f64 = @floatFromInt(entries.items[k].count);
+                        if (c < avg * 1.25 or c < 2) break;
+                    }
                 }
                 cs.mcv = try gpa.alloc(Value, k);
                 cs.mcv_freq = try gpa.alloc(f64, k);
@@ -201,6 +255,24 @@ pub const Table = struct {
                 }
             }
 
+            if (nums.items.len == 0 and non_null > 0) {
+                var texts: std.ArrayList([]const u8) = .empty;
+                defer texts.deinit(gpa);
+                for (t.rows.items) |row| if (row[ci] == .text) try texts.append(gpa, row[ci].text);
+                if (texts.items.len > 0) {
+                    std.mem.sort([]const u8, texts.items, {}, struct {
+                        fn lt(_: void, a: []const u8, b: []const u8) bool {
+                            return std.mem.order(u8, a, b) == .lt;
+                        }
+                    }.lt);
+                    cs.text_hist = try gpa.alloc(Value, HISTOGRAM_BUCKETS + 1);
+                    const m = texts.items.len;
+                    for (0..HISTOGRAM_BUCKETS + 1) |b| {
+                        const idx = @min(m - 1, (b * (m - 1)) / HISTOGRAM_BUCKETS);
+                        cs.text_hist[b] = .{ .text = try gpa.dupe(u8, texts.items[idx]) };
+                    }
+                }
+            }
             if (nums.items.len > 0) {
                 std.mem.sort(f64, nums.items, {}, std.sort.asc(f64));
                 cs.min = nums.items[0];
@@ -328,4 +400,6 @@ test "analyze collects ndv, mcv and histogram" {
     try std.testing.expectEqual(@as(f64, 0), s[0].min.?);
     try std.testing.expectEqual(@as(f64, 99), s[0].max.?);
     try std.testing.expectEqual(@as(usize, 1), t.indexOn(0).?.lookup(.{ .int = 42 }).len);
+    try std.testing.expectEqual(@as(usize, 10), t.indexOn(0).?.range(.{ .v = .{ .int = 10 }, .inclusive = true }, .{ .v = .{ .int = 20 }, .inclusive = false }).len);
+    try std.testing.expectEqual(@as(usize, HISTOGRAM_BUCKETS + 1), s[1].text_hist.len);
 }

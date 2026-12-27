@@ -118,7 +118,7 @@ const reserved = [_][]const u8{
     "JOIN",    "INNER", "LEFT",  "RIGHT",   "FULL",   "OUTER",  "CROSS", "ON",     "AND",
     "OR",      "NOT",   "AS",    "ASC",     "DESC",   "IS",     "NULL",  "IN",     "BETWEEN",
     "LIKE",    "UNION", "VALUES", "INSERT", "INTO",   "CREATE", "TABLE", "INDEX",  "DISTINCT",
-    "EXPLAIN", "SET",
+    "EXPLAIN", "SET",     "USING", "EXISTS",
 };
 
 fn isReserved(word: []const u8) bool {
@@ -384,12 +384,22 @@ pub const Parser = struct {
             const cross = p.acceptKw("CROSS");
             const inner = p.acceptKw("INNER");
             if (p.acceptKw("JOIN")) {
-                try from.append(p.arena, try p.fromItem());
+                var item = try p.fromItem();
                 if (!cross and p.acceptKw("ON")) {
                     try ons.append(p.arena, try p.expr());
+                } else if (!cross and p.acceptKw("USING")) {
+                    try p.expectSym("(");
+                    var cols: std.ArrayList([]const u8) = .empty;
+                    while (true) {
+                        try cols.append(p.arena, try p.identifier());
+                        if (!p.acceptSym(",")) break;
+                    }
+                    try p.expectSym(")");
+                    item.using = cols.items;
                 } else if (!cross) {
-                    return p.fail("expected ON after JOIN", .{});
+                    return p.fail("expected ON or USING after JOIN", .{});
                 }
+                try from.append(p.arena, item);
                 continue;
             }
             if (cross or inner) return p.fail("expected JOIN", .{});
@@ -605,7 +615,7 @@ pub const Parser = struct {
             },
             .symbol => {
                 if (p.acceptSym("(")) {
-                    if (p.isKw("SELECT")) return p.fail("subqueries are not supported", .{});
+                    if (p.isKw("SELECT")) return p.fail("only EXISTS (SELECT ...) subqueries are supported", .{});
                     const e = try p.expr();
                     try p.expectSym(")");
                     return e;
@@ -622,6 +632,14 @@ pub const Parser = struct {
                     return p.newExpr(.{ .literal = .{ .int = if (std.ascii.eqlIgnoreCase(t.text, "TRUE")) 1 else 0 } });
                 }
                 if (t.kind == .ident and std.ascii.eqlIgnoreCase(t.text, "CASE")) return p.fail("CASE is not supported", .{});
+                if (t.kind == .ident and std.ascii.eqlIgnoreCase(t.text, "EXISTS")) {
+                    _ = p.advance();
+                    try p.expectSym("(");
+                    try p.expectKw("SELECT");
+                    const sub = try p.select();
+                    try p.expectSym(")");
+                    return p.newExpr(.{ .exists = sub });
+                }
                 // Function call.
                 if (t.kind == .ident and p.peekAt(1).kind == .symbol and std.mem.eql(u8, p.peekAt(1).text, "(")) {
                     _ = p.advance();
@@ -718,6 +736,9 @@ test "parse errors carry position" {
     var err: []const u8 = "";
     try std.testing.expectError(error.ParseError, parseScript(arena.allocator(), "SELECT FROM t", &err));
     try std.testing.expect(std.mem.indexOf(u8, err, "position") != null);
+    const u = try parseScript(arena.allocator(), "SELECT * FROM a JOIN b USING (x, y) WHERE EXISTS (SELECT 1 FROM c WHERE c.x = a.x)", &err);
+    try std.testing.expectEqual(@as(usize, 2), u[0].select.from[1].using.len);
+    try std.testing.expect(u[0].select.where.?.* == .exists);
     try std.testing.expectError(error.ParseError, parseScript(arena.allocator(), "SELECT * FROM a LEFT JOIN b ON a.x = b.x", &err));
     try std.testing.expect(std.mem.indexOf(u8, err, "inner joins") != null);
 }

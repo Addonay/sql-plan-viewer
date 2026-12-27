@@ -17,8 +17,11 @@ const Table = catalog.Table;
 
 pub const Error = error{ PlanError, OutOfMemory };
 
-/// Work charged for one index probe (hashing the key and finding the bucket).
-pub const INDEX_PROBE_COST: f64 = 3;
+/// Work charged for one index probe (the binary search into the index).
+pub const INDEX_PROBE_COST: f64 = 4;
+/// Work charged for each row fetched through an index. Index fetches jump around
+/// the table, so they count 4 sequential reads, like PostgreSQL's random_page_cost.
+pub const INDEX_FETCH_COST: f64 = 4;
 /// Work charged for inserting one row into a hash join's table (hash, then store),
 /// so the planner builds on the smaller input.
 pub const HASH_BUILD_COST: f64 = 2;
@@ -53,6 +56,7 @@ pub const OpKind = enum {
     project,
     distinct,
     limit,
+    semi_join,
 
     pub fn label(k: OpKind) []const u8 {
         return switch (k) {
@@ -67,9 +71,12 @@ pub const OpKind = enum {
             .project => "Project",
             .distinct => "Distinct",
             .limit => "Limit",
+            .semi_join => "Semi Join",
         };
     }
 };
+
+pub const SemiMode = enum { hash, index, nested };
 
 pub const AggSpec = struct { kind: ast.AggKind, arg: ?*Expr };
 
@@ -90,6 +97,15 @@ pub const Node = struct {
     rel: u16 = 0,
     index_col: u16 = 0,
     index_key: Value = .null,
+    /// Range index scans: bounds on the indexed column.
+    is_range: bool = false,
+    range_lo: ?catalog.Bound = null,
+    range_hi: ?catalog.Bound = null,
+    /// Semi and anti joins (EXISTS / NOT EXISTS).
+    semi_mode: SemiMode = .hash,
+    anti: bool = false,
+    label: []const u8 = "",
+    table_name: []const u8 = "",
     /// Scan: predicates on the table row. Joins: residual predicates on the joined row.
     filters: []*Expr = &.{},
     left_keys: []*Expr = &.{},
@@ -142,6 +158,10 @@ pub const Planner = struct {
     rels: std.ArrayList(Rel) = .empty,
     err: []const u8 = "",
     considered: u64 = 0,
+    /// Tables of the main query come first in `rels`; EXISTS tables follow.
+    n_outer: usize = 0,
+    /// While resolving an EXISTS subquery: its table, searched before the outer ones.
+    inner_scope: ?u16 = null,
 
     fn fail(p: *Planner, comptime fmt: []const u8, args: anytype) Error {
         p.err = try std.fmt.allocPrint(p.arena, fmt, args);
@@ -163,8 +183,15 @@ pub const Planner = struct {
     // ----------------------------------------------------------------- names
 
     fn resolveColumn(p: *Planner, table: ?[]const u8, name: []const u8) Error!ColRef {
+        if (p.inner_scope) |ir| {
+            const r = p.rels.items[ir];
+            const alias_ok = if (table) |t| std.ascii.eqlIgnoreCase(t, r.alias) else true;
+            if (alias_ok) if (r.table.colIndex(name)) |ci| return .{ .rel = ir, .col = ci };
+            if (table) |t| if (std.ascii.eqlIgnoreCase(t, r.alias))
+                return p.fail("table '{s}' has no column '{s}'", .{ r.table.name, name });
+        }
         var found: ?ColRef = null;
-        for (p.rels.items, 0..) |r, ri| {
+        for (p.rels.items[0..p.n_outer], 0..) |r, ri| {
             if (table) |t| if (!std.ascii.eqlIgnoreCase(t, r.alias)) continue;
             if (r.table.colIndex(name)) |ci| {
                 if (found != null) return p.fail("column '{s}' is ambiguous; prefix it with a table name", .{name});
@@ -173,7 +200,7 @@ pub const Planner = struct {
         }
         if (found) |f| return f;
         if (table) |t| {
-            for (p.rels.items) |r| if (std.ascii.eqlIgnoreCase(t, r.alias))
+            for (p.rels.items[0..p.n_outer]) |r| if (std.ascii.eqlIgnoreCase(t, r.alias))
                 return p.fail("table '{s}' has no column '{s}'", .{ r.table.name, name });
             return p.fail("no table named '{s}' in FROM", .{t});
         }
@@ -200,6 +227,7 @@ pub const Planner = struct {
                 for (f.args, 0..) |a, i| args[i] = try p.resolve(a);
                 break :blk p.newExpr(.{ .func = .{ .name = f.name, .args = args, .star = f.star } });
             },
+            .exists => p.fail("EXISTS is only supported as a condition joined to the rest of WHERE with AND", .{}),
         };
     }
 
@@ -222,6 +250,7 @@ pub const Planner = struct {
                 for (f.args) |a| m |= maskOf(a);
                 break :blk m;
             },
+            .exists => 0,
         };
     }
 
@@ -243,6 +272,7 @@ pub const Planner = struct {
                 for (f.args) |a| if (containsAgg(a)) break :blk true;
                 break :blk false;
             },
+            .exists => false,
         };
     }
 
@@ -271,6 +301,7 @@ pub const Planner = struct {
                 for (f.args, 0..) |a, i| args[i] = try p.bind(a, schema);
                 break :blk p.newExpr(.{ .func = .{ .name = f.name, .args = args, .star = f.star } });
             },
+            .exists => p.fail("internal: unplanned EXISTS", .{}),
         };
     }
 
@@ -352,6 +383,7 @@ pub const Planner = struct {
                 try buf.appendSlice(a, if (x.negated) " NOT LIKE " else " LIKE ");
                 try p.writeExpr(buf, x.pattern, true);
             },
+            .exists => try buf.appendSlice(a, "EXISTS (...)"),
             .func => |f| {
                 try buf.print(a, "{s}(", .{f.name});
                 if (f.star) try buf.append(a, '*');
@@ -421,11 +453,46 @@ pub const Planner = struct {
         return (@as(f64, @floatFromInt(b)) + within) / nb;
     }
 
+    /// Fraction of non-null rows with text below `x`, from the text histogram.
+    fn textFractionBelow(h: []const Value, x: []const u8) f64 {
+        if (h.len < 2) return DEFAULT_INEQ_SEL;
+        if (std.mem.order(u8, x, h[0].text) != .gt) return 0;
+        if (std.mem.order(u8, x, h[h.len - 1].text) == .gt) return 1;
+        var b: usize = 0;
+        while (b + 1 < h.len and std.mem.order(u8, h[b + 1].text, x) == .lt) b += 1;
+        const lo = h[b].text;
+        const hi = h[@min(b + 1, h.len - 1)].text;
+        // Interpolate inside the bucket by reading the strings as numbers after
+        // their common prefix, as PostgreSQL does (it works well for ISO dates).
+        var pre: usize = 0;
+        while (pre < lo.len and pre < hi.len and lo[pre] == hi[pre]) pre += 1;
+        const a = strScalar(lo, pre);
+        const z = strScalar(hi, pre);
+        const v = strScalar(x, pre);
+        const within: f64 = if (z > a) std.math.clamp((v - a) / (z - a), 0, 1) else 0.5;
+        return (@as(f64, @floatFromInt(b)) + within) / @as(f64, @floatFromInt(h.len - 1));
+    }
+
+    fn strScalar(s: []const u8, skip: usize) f64 {
+        var v: f64 = 0;
+        var scale: f64 = 1;
+        var i = skip;
+        while (i < s.len and i < skip + 8) : (i += 1) {
+            scale /= 256;
+            v += @as(f64, @floatFromInt(s[i])) * scale;
+        }
+        return v;
+    }
+
     fn rangeSel(p: *Planner, r: ColRef, op: ast.BinOp, v: Value) f64 {
         const cs = p.colStats(r) orelse return DEFAULT_INEQ_SEL;
-        const x = v.asFloat() orelse return DEFAULT_INEQ_SEL;
-        if (cs.hist.len < 2) return DEFAULT_INEQ_SEL;
-        const below = fractionBelow(cs, x);
+        const below = if (v == .text and cs.text_hist.len >= 2)
+            textFractionBelow(cs.text_hist, v.text)
+        else blk: {
+            const x = v.asFloat() orelse return DEFAULT_INEQ_SEL;
+            if (cs.hist.len < 2) return DEFAULT_INEQ_SEL;
+            break :blk fractionBelow(cs, x);
+        };
         const eq = p.eqSel(r, v) / @max(1e-9, 1 - cs.null_frac);
         const nn = 1 - cs.null_frac;
         const frac = switch (op) {
@@ -517,14 +584,50 @@ pub const Planner = struct {
         var eq_cols: [16]ColRef = undefined;
         var eq_sels: [16]f64 = undefined;
         var n_eq: usize = 0;
+        // A lower and an upper bound on the same column describe one range:
+        // P(lo <= x < hi) = P(x >= lo) + P(x < hi) - P(not null), not their product.
+        var range_cols: [16]ColRef = undefined;
+        var range_lo: [16]?f64 = undefined;
+        var range_hi: [16]?f64 = undefined;
+        var n_range: usize = 0;
         for (preds) |pr| {
-            if (asColLit(pr.e)) |cl| if (cl.op == .eq and n_eq < eq_cols.len) {
-                eq_cols[n_eq] = cl.col;
-                eq_sels[n_eq] = pr.sel;
-                n_eq += 1;
-                continue;
-            };
+            if (asColLit(pr.e)) |cl| {
+                if (cl.op == .eq and n_eq < eq_cols.len) {
+                    eq_cols[n_eq] = cl.col;
+                    eq_sels[n_eq] = pr.sel;
+                    n_eq += 1;
+                    continue;
+                }
+                const is_lo = cl.op == .gt or cl.op == .ge;
+                const is_hi = cl.op == .lt or cl.op == .le;
+                if ((is_lo or is_hi) and cl.lit != .null) {
+                    var slot: ?usize = null;
+                    for (0..n_range) |i| if (range_cols[i].eql(cl.col)) {
+                        slot = i;
+                    };
+                    if (slot == null and n_range < range_cols.len) {
+                        slot = n_range;
+                        range_cols[n_range] = cl.col;
+                        range_lo[n_range] = null;
+                        range_hi[n_range] = null;
+                        n_range += 1;
+                    }
+                    if (slot) |i| {
+                        const target = if (is_lo) &range_lo[i] else &range_hi[i];
+                        if (target.* == null) {
+                            target.* = pr.sel;
+                            continue;
+                        }
+                    }
+                }
+            }
             sel *= pr.sel;
+        }
+        for (0..n_range) |i| {
+            if (range_lo[i] != null and range_hi[i] != null) {
+                const nn = 1 - p.nullFrac(range_cols[i]);
+                sel *= std.math.clamp(range_lo[i].? + range_hi[i].? - nn, 0.0001, 1);
+            } else sel *= (range_lo[i] orelse 1) * (range_hi[i] orelse 1);
         }
         var implied: [16]bool = @splat(false);
         var determinant: [16]bool = @splat(false);
@@ -579,6 +682,7 @@ pub const Planner = struct {
 
         var best = try p.newNode(.{
             .kind = .seq_scan,
+            .table_name = t.name,
             .schema = schema,
             .width = @intCast(t.columns.len),
             .mask = mask,
@@ -599,7 +703,7 @@ pub const Planner = struct {
             const ix = t.indexOn(cl.col.col) orelse continue;
             p.considered += 1;
             const matches = n * pr.sel;
-            var cost = INDEX_PROBE_COST + matches;
+            var cost = INDEX_PROBE_COST + INDEX_FETCH_COST * matches;
             const disabled = !p.settings.enable_indexscan;
             if (disabled) cost += DISABLE_COST;
             if (cost >= best.est_cost) continue;
@@ -607,6 +711,7 @@ pub const Planner = struct {
             for (local, 0..) |q, qi| if (qi != pi) try rest.append(p.arena, q.e);
             best = try p.newNode(.{
                 .kind = .index_scan,
+                .table_name = t.name,
                 .schema = schema,
                 .width = @intCast(t.columns.len),
                 .mask = mask,
@@ -620,6 +725,71 @@ pub const Planner = struct {
                 .filters = try p.bindAll(rest.items, schema),
                 .filter_text = try p.joinTexts(rest.items),
                 .detail = try std.fmt.allocPrint(p.arena, "{s} using {s} ({s})", .{ seq_detail, ix.name, try p.exprText(pr.e) }),
+            });
+        }
+        // A range on an indexed column (<, <=, >, >=, BETWEEN) reads just that slice.
+        for (t.indexes.items) |*ix| {
+            var lo: ?catalog.Bound = null;
+            var hi: ?catalog.Bound = null;
+            var bound: std.ArrayList(Pred) = .empty;
+            var bound_idx: std.ArrayList(usize) = .empty;
+            for (local, 0..) |pr, pi| {
+                if (asColLit(pr.e)) |cl| {
+                    if (cl.col.col != ix.col or cl.lit == .null) continue;
+                    switch (cl.op) {
+                        .gt, .ge => if (lo == null) {
+                            lo = .{ .v = cl.lit, .inclusive = cl.op == .ge };
+                            try bound.append(p.arena, pr);
+                            try bound_idx.append(p.arena, pi);
+                        },
+                        .lt, .le => if (hi == null) {
+                            hi = .{ .v = cl.lit, .inclusive = cl.op == .le };
+                            try bound.append(p.arena, pr);
+                            try bound_idx.append(p.arena, pi);
+                        },
+                        else => {},
+                    }
+                } else if (pr.e.* == .between) {
+                    const x = pr.e.between;
+                    if (x.negated or x.e.* != .ref or x.e.ref.col != ix.col or lo != null or hi != null) continue;
+                    if (x.lo.* != .literal or x.hi.* != .literal or x.lo.literal == .null or x.hi.literal == .null) continue;
+                    lo = .{ .v = x.lo.literal, .inclusive = true };
+                    hi = .{ .v = x.hi.literal, .inclusive = true };
+                    try bound.append(p.arena, pr);
+                    try bound_idx.append(p.arena, pi);
+                }
+            }
+            if (lo == null and hi == null) continue;
+            p.considered += 1;
+            const matches = n * p.conjSel(bound.items);
+            var cost = INDEX_PROBE_COST + INDEX_FETCH_COST * matches;
+            const disabled = !p.settings.enable_indexscan;
+            if (disabled) cost += DISABLE_COST;
+            if (cost >= best.est_cost) continue;
+            var rest: std.ArrayList(*Expr) = .empty;
+            for (local, 0..) |q, qi| {
+                if (std.mem.indexOfScalar(usize, bound_idx.items, qi) == null) try rest.append(p.arena, q.e);
+            }
+            var bexprs: std.ArrayList(*Expr) = .empty;
+            for (bound.items) |b| try bexprs.append(p.arena, b.e);
+            best = try p.newNode(.{
+                .kind = .index_scan,
+                .table_name = t.name,
+                .schema = schema,
+                .width = @intCast(t.columns.len),
+                .mask = mask,
+                .rel = rel,
+                .index_col = ix.col,
+                .is_range = true,
+                .range_lo = lo,
+                .range_hi = hi,
+                .est_rows = est_rows,
+                .est_self = cost,
+                .est_cost = cost,
+                .disabled = disabled,
+                .filters = try p.bindAll(rest.items, schema),
+                .filter_text = try p.joinTexts(rest.items),
+                .detail = try std.fmt.allocPrint(p.arena, "{s} using {s} ({s})", .{ seq_detail, ix.name, try p.joinTexts(bexprs.items) }),
             });
         }
         return best;
@@ -768,7 +938,7 @@ pub const Planner = struct {
                 p.considered += 1;
                 const n = t.rowCount();
                 const per_probe = n / p.ndvOf(rk.ref);
-                var self = l.est_rows * (INDEX_PROBE_COST + per_probe);
+                var self = l.est_rows * (INDEX_PROBE_COST + INDEX_FETCH_COST * per_probe);
                 const disabled = !p.settings.enable_indexscan;
                 if (disabled) self += DISABLE_COST;
                 const cost = l.est_cost + self;
@@ -782,6 +952,7 @@ pub const Planner = struct {
                 // over all of those loops, and the join itself only glues rows together.
                 const rnode = try p.newNode(.{
                     .kind = .index_scan,
+                    .table_name = t.name,
                     .schema = r.schema,
                     .width = r.width,
                     .mask = r.mask,
@@ -822,7 +993,7 @@ pub const Planner = struct {
     }
 
     fn joinSearch(p: *Planner, ctx: *JoinCtx, search: *std.ArrayList(SearchEntry), strategy: *[]const u8) Error!*Node {
-        const n: u16 = @intCast(p.rels.items.len);
+        const n: u16 = @intCast(p.n_outer);
         if (n == 1) return ctx.singles[0];
         const full: u16 = (@as(u16, 1) << @intCast(n)) - 1;
 
@@ -924,6 +1095,7 @@ pub const Planner = struct {
                 for (f.args, 0..) |a, i| args[i] = try p.rewriteAgg(ctx, a);
                 break :blk p.newExpr(.{ .func = .{ .name = f.name, .args = args, .star = f.star } });
             },
+            .exists => p.fail("EXISTS is not allowed here", .{}),
         };
     }
 
@@ -958,6 +1130,191 @@ pub const Planner = struct {
 
     const ItemOut = struct { raw: *Expr, alias: ?[]const u8, name: []const u8 };
 
+    /// Plans `EXISTS (SELECT ... FROM t WHERE ...)` (or NOT EXISTS) as a semi
+    /// (anti) join of the current tree with t. The left rows come out at most once.
+    fn planSemi(p: *Planner, left: *Node, sub: *ast.Select, anti: bool) Error!*Node {
+        if (sub.from.len != 1) return p.fail("an EXISTS subquery may read only one table", .{});
+        if (sub.group_by.len > 0 or sub.having != null or sub.limit != null)
+            return p.fail("GROUP BY, HAVING and LIMIT are not supported inside EXISTS", .{});
+        if (sub.on_conds.len > 0) return p.fail("joins are not supported inside EXISTS", .{});
+        const f = sub.from[0];
+        const t = p.cat.get(f.table) orelse return p.fail("no table named '{s}'", .{f.table});
+        for (p.rels.items) |r| if (std.ascii.eqlIgnoreCase(r.alias, f.alias))
+            return p.fail("table name '{s}' is used twice; give the EXISTS table its own alias", .{f.alias});
+        if (p.rels.items.len >= 16) return p.fail("too many tables", .{});
+        const rel: u16 = @intCast(p.rels.items.len);
+        try p.rels.append(p.arena, .{ .table = t, .alias = f.alias });
+        const bit = @as(u16, 1) << @intCast(rel);
+
+        var conj: std.ArrayList(*Expr) = .empty;
+        if (sub.where) |w| {
+            if (containsAgg(w)) return p.fail("aggregates are not allowed in WHERE", .{});
+            p.inner_scope = rel;
+            defer p.inner_scope = null;
+            try p.splitAnd(try p.resolve(w), &conj);
+        }
+        var local: std.ArrayList(Pred) = .empty;
+        var corr: std.ArrayList(*Expr) = .empty;
+        for (conj.items) |e| {
+            const m = maskOf(e);
+            if (m == bit or m == 0) {
+                try local.append(p.arena, .{ .e = e, .mask = bit, .sel = p.predSel(e) });
+            } else try corr.append(p.arena, e);
+        }
+        const inner = try p.accessPath(rel, local.items);
+
+        // Correlation keys: inner.col = expression over the outer tables.
+        var lkeys: std.ArrayList(*Expr) = .empty;
+        var rkeys: std.ArrayList(*Expr) = .empty;
+        var key_texts: std.ArrayList(*Expr) = .empty;
+        var residual: std.ArrayList(*Expr) = .empty;
+        for (corr.items) |e| {
+            if (e.* == .binary and e.binary.op == .eq) {
+                const lm = maskOf(e.binary.l);
+                const rm = maskOf(e.binary.r);
+                if (rm == bit and lm != 0 and lm & left.mask == lm) {
+                    try lkeys.append(p.arena, e.binary.l);
+                    try rkeys.append(p.arena, e.binary.r);
+                    try key_texts.append(p.arena, e);
+                    continue;
+                }
+                if (lm == bit and rm != 0 and rm & left.mask == rm) {
+                    try lkeys.append(p.arena, e.binary.r);
+                    try rkeys.append(p.arena, e.binary.l);
+                    try key_texts.append(p.arena, e);
+                    continue;
+                }
+            }
+            if (maskOf(e) & ~(left.mask | bit) != 0) return p.fail("EXISTS refers to a table that isn't available", .{});
+            try residual.append(p.arena, e);
+        }
+
+        var schema = try p.arena.alloc(ColRef, left.schema.len + inner.schema.len);
+        @memcpy(schema[0..left.schema.len], left.schema);
+        @memcpy(schema[left.schema.len..], inner.schema);
+
+        // Fraction of left rows that find a match.
+        const n_inner = t.rowCount();
+        const inner_rows = p.baseRows(rel, local.items);
+        const filter_frac = if (n_inner > 0) @min(1, inner_rows / n_inner) else 1;
+        var match: f64 = 0.5;
+        if (rkeys.items.len > 0 and rkeys.items[0].* == .ref) {
+            const ndv_in = @min(p.ndvOf(rkeys.items[0].ref), inner_rows);
+            const ndv_out = if (lkeys.items[0].* == .ref) p.ndvOf(lkeys.items[0].ref) else DEFAULT_NDV;
+            match = @min(1, ndv_in / ndv_out);
+        }
+        const out_frac = if (anti) 1 - match else match;
+        const L = left.est_rows;
+        const out_rows = @max(1, L * out_frac);
+
+        const base: Node = .{
+            .kind = .semi_join,
+            .left = left,
+            .schema = left.schema,
+            .width = left.width,
+            .mask = left.mask,
+            .anti = anti,
+            .label = if (anti) "Anti Join" else "Semi Join",
+            .est_rows = out_rows,
+            .filters = try p.bindAll(residual.items, schema),
+            .filter_text = try p.joinTexts(residual.items),
+        };
+        var best: ?*Node = null;
+
+        // Nested loop: scan the materialized inner rows until one matches.
+        {
+            p.considered += 1;
+            const per = inner.est_rows * (match * 0.5 + (1 - match));
+            var self = L * @max(1, per);
+            const disabled = !p.settings.enable_nestloop;
+            if (disabled) self += DISABLE_COST;
+            var all: std.ArrayList(*Expr) = .empty;
+            for (corr.items) |e| try all.append(p.arena, e);
+            var n = base;
+            n.semi_mode = .nested;
+            n.right = inner;
+            n.est_self = self;
+            n.est_cost = left.est_cost + inner.est_cost + self;
+            n.disabled = disabled;
+            n.filters = try p.bindAll(all.items, schema);
+            n.filter_text = "";
+            n.detail = if (all.items.len == 0) "no correlation" else try p.joinTexts(all.items);
+            best = try p.newNode(n);
+        }
+        if (lkeys.items.len > 0) {
+            // Hash: build a table of the inner keys, probe once per left row.
+            p.considered += 1;
+            var self = HASH_BUILD_COST * inner.est_rows + 2 * L;
+            const disabled = !p.settings.enable_hashjoin;
+            if (disabled) self += DISABLE_COST;
+            const cost = left.est_cost + inner.est_cost + self;
+            if (cost < best.?.est_cost) {
+                var n = base;
+                n.semi_mode = .hash;
+                n.right = inner;
+                n.est_self = self;
+                n.est_cost = cost;
+                n.disabled = disabled;
+                n.left_keys = try p.bindAll(lkeys.items, left.schema);
+                n.right_keys = try p.bindAll(rkeys.items, inner.schema);
+                n.detail = try p.joinTexts(key_texts.items);
+                best = try p.newNode(n);
+            }
+            // Index: probe the inner table's index and stop at the first match.
+            if (rkeys.items[0].* == .ref) if (t.indexOn(rkeys.items[0].ref.col)) |ix| {
+                p.considered += 1;
+                const m = n_inner / p.ndvOf(rkeys.items[0].ref);
+                const hit_cost = @min(m, 1 / @max(filter_frac, 1e-6));
+                const per = match * hit_cost + (1 - match) * m;
+                var iself = L * (INDEX_PROBE_COST + INDEX_FETCH_COST * per);
+                const idisabled = !p.settings.enable_indexscan;
+                if (idisabled) iself += DISABLE_COST;
+                const icost = left.est_cost + iself;
+                if (icost < best.?.est_cost) {
+                    var lexprs: std.ArrayList(*Expr) = .empty;
+                    for (local.items) |pr| try lexprs.append(p.arena, pr.e);
+                    var rest: std.ArrayList(*Expr) = .empty;
+                    for (corr.items) |e| if (e != key_texts.items[0]) try rest.append(p.arena, e);
+                    const rnode = try p.newNode(.{
+                        .kind = .index_scan,
+                        .table_name = t.name,
+                        .schema = inner.schema,
+                        .width = inner.width,
+                        .mask = bit,
+                        .rel = rel,
+                        .index_col = rkeys.items[0].ref.col,
+                        .est_rows = @max(1, L * match),
+                        .est_self = iself,
+                        .est_cost = iself,
+                        .disabled = idisabled,
+                        .filters = try p.bindAll(lexprs.items, inner.schema),
+                        .filter_text = try p.joinTexts(lexprs.items),
+                        .detail = try std.fmt.allocPrint(p.arena, "{s}{s}{s} using {s} (per outer row)", .{
+                            t.name,
+                            if (std.mem.eql(u8, f.alias, t.name)) "" else " AS ",
+                            if (std.mem.eql(u8, f.alias, t.name)) "" else f.alias,
+                            ix.name,
+                        }),
+                    });
+                    var n = base;
+                    n.semi_mode = .index;
+                    n.right = rnode;
+                    n.rel = rel;
+                    n.index_col = rkeys.items[0].ref.col;
+                    n.est_self = 0;
+                    n.est_cost = icost;
+                    n.disabled = idisabled;
+                    n.probe_key = try p.bind(lkeys.items[0], left.schema);
+                    n.filters = try p.bindAll(rest.items, schema);
+                    n.filter_text = try p.joinTexts(rest.items);
+                    n.detail = try p.exprText(key_texts.items[0]);
+                    best = try p.newNode(n);
+                }
+            };
+        }
+        return best.?;
+    }
+
     pub fn planSelect(p: *Planner, s: *const ast.Select) Error!Plan {
         // FROM
         for (s.from) |f| {
@@ -966,6 +1323,7 @@ pub const Planner = struct {
                 return p.fail("table name '{s}' is used twice in FROM; give one an alias", .{f.alias});
             try p.rels.append(p.arena, .{ .table = t, .alias = f.alias });
         }
+        p.n_outer = p.rels.items.len;
         const nrels: u16 = @intCast(p.rels.items.len);
 
         // Select list, with * expanded.
@@ -992,12 +1350,40 @@ pub const Planner = struct {
             },
         };
 
-        // Predicates from ON and WHERE.
+        // Predicates from ON, USING and WHERE. EXISTS conditions are set aside and
+        // planned as semi joins once the main join tree is chosen.
         var conj: std.ArrayList(*Expr) = .empty;
         for (s.on_conds) |e| try p.splitAnd(try p.resolve(e), &conj);
+        for (s.from, 0..) |f, fi| {
+            for (f.using) |cname| {
+                const rc = p.rels.items[fi].table.colIndex(cname) orelse
+                    return p.fail("USING column '{s}' is not in table '{s}'", .{ cname, p.rels.items[fi].table.name });
+                var left: ?ColRef = null;
+                for (p.rels.items[0..fi], 0..) |r, ri| if (r.table.colIndex(cname)) |ci| {
+                    left = .{ .rel = @intCast(ri), .col = ci };
+                    break;
+                };
+                const l = left orelse return p.fail("USING column '{s}' is not in any earlier table", .{cname});
+                try conj.append(p.arena, try p.newExpr(.{ .binary = .{
+                    .op = .eq,
+                    .l = try p.newExpr(.{ .ref = l }),
+                    .r = try p.newExpr(.{ .ref = .{ .rel = @intCast(fi), .col = rc } }),
+                } }));
+            }
+        }
+        const SemiReq = struct { sub: *ast.Select, anti: bool };
+        var semis: std.ArrayList(SemiReq) = .empty;
         if (s.where) |w| {
             if (containsAgg(w)) return p.fail("aggregates are not allowed in WHERE; use HAVING", .{});
-            try p.splitAnd(try p.resolve(w), &conj);
+            var raw: std.ArrayList(*Expr) = .empty;
+            try p.splitAnd(w, &raw);
+            for (raw.items) |e| {
+                if (e.* == .exists) {
+                    try semis.append(p.arena, .{ .sub = e.exists, .anti = false });
+                } else if (e.* == .unary and e.unary.op == .not and e.unary.e.* == .exists) {
+                    try semis.append(p.arena, .{ .sub = e.unary.e.exists, .anti = true });
+                } else try conj.append(p.arena, try p.resolve(e));
+            }
         }
         for (conj.items) |e| if (containsAgg(e)) return p.fail("aggregates are not allowed in ON", .{});
         var preds = try p.arena.alloc(Pred, conj.items.len);
@@ -1027,6 +1413,7 @@ pub const Planner = struct {
         for (ctx.singles) |sn| try search.append(p.arena, .{ .mask = sn.mask, .rows = sn.est_rows, .cost = sn.est_cost, .kind = sn.kind });
         var strategy: []const u8 = "single table";
         var root = try p.joinSearch(&ctx, &search, &strategy);
+        for (semis.items) |sr| root = try p.planSemi(root, sr.sub, sr.anti);
         const rel_schema = root.schema;
 
         // Resolve select items, GROUP BY, HAVING and ORDER BY.
@@ -1141,11 +1528,22 @@ pub const Planner = struct {
         });
 
         if (s.distinct) {
+            // Distinct rows: the product of the columns' distinct counts, when the
+            // select list is plain columns; otherwise a guess of half.
+            var distinct_rows = root.est_rows * 0.5;
+            if (!has_agg) {
+                var prod: f64 = 1;
+                var all_refs = true;
+                for (sel_exprs) |e| {
+                    if (e.* == .ref) prod *= p.ndvOf(e.ref) else all_refs = false;
+                }
+                if (all_refs) distinct_rows = @min(root.est_rows, prod);
+            }
             root = try p.newNode(.{
                 .kind = .distinct,
                 .left = root,
                 .width = root.width,
-                .est_rows = @max(1, root.est_rows * 0.5),
+                .est_rows = @max(1, distinct_rows),
                 .est_self = root.est_rows,
                 .est_cost = root.est_cost + root.est_rows,
             });
