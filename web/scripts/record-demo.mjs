@@ -1,11 +1,14 @@
 // Records screenshots of the app with Playwright and stitches them into
-// docs/demo.gif with ffmpeg. Run after `npm run build`; it serves dist/ itself.
+// docs/demo.gif. Run after `npm run build`; it serves dist/ itself.
 //   node scripts/record-demo.mjs [outDir]
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
-import { readFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import gifenc from 'gifenc';
+import { PNG } from 'pngjs';
+
+const { GIFEncoder, quantize, applyPalette } = gifenc;
 
 const dist = resolve(import.meta.dirname, '..', 'dist');
 const out = resolve(process.argv[2] ?? join(import.meta.dirname, '..', '..', 'docs'));
@@ -25,7 +28,7 @@ const server = createServer(async (req, res) => {
 }).listen(4317);
 
 const browser = await chromium.launch();
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
 page.on('pageerror', (e) => console.error('page error:', e.message));
 page.on('console', (m) => m.type() === 'error' && console.error('console:', m.text()));
 await page.goto('http://localhost:4317/');
@@ -33,11 +36,11 @@ await page.waitForSelector('.card', { timeout: 30000 });
 await page.waitForTimeout(600);
 
 let n = 0;
-const frames = [];
+const frames = []; // [file, seconds]
 async function shot(name, hold = 1) {
   const file = join(out, 'frames', `${String(n++).padStart(2, '0')}-${name}.png`);
   await page.screenshot({ path: file });
-  for (let i = 0; i < hold; i++) frames.push(file);
+  frames.push([file, hold]);
   console.log('captured', file);
 }
 
@@ -64,9 +67,14 @@ await page.locator('#explainer').screenshot({ path: join(out, 'frames', 'explain
 await browser.close();
 server.close();
 
-// Concatenate frames: each listed file shows for 1 second.
-const list = frames.map((f) => `file '${f}'\nduration 1`).join('\n') + `\nfile '${frames[frames.length - 1]}'\n`;
-const listFile = join(out, 'frames', 'list.txt');
-await (await import('node:fs/promises')).writeFile(listFile, list);
-execFileSync('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-vf', 'fps=2,scale=1200:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=4', join(out, 'demo.gif')], { stdio: 'inherit' });
+// Encode the GIF in plain JavaScript (no ffmpeg needed).
+const gif = GIFEncoder();
+for (const [file, seconds] of frames) {
+  const png = PNG.sync.read(await readFile(file));
+  const palette = quantize(png.data, 256);
+  const index = applyPalette(png.data, palette);
+  gif.writeFrame(index, png.width, png.height, { palette, delay: seconds * 1000 });
+}
+gif.finish();
+await writeFile(join(out, 'demo.gif'), gif.bytes());
 console.log('wrote', join(out, 'demo.gif'));

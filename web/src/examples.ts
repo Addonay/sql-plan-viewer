@@ -113,7 +113,7 @@ WHERE c.country = 'Ghana' AND p.category = 'Phones';`,
   {
     id: 'non-sargable',
     title: '2. The function that hides an index',
-    lede: 'Wrapping an indexed column in a function forces a full scan, and leaves the estimator guessing.',
+    lede: 'Wrapping an indexed column in a function forces a full scan of customers (3,017 row touches instead of 21), and leaves the estimator guessing.',
     slow: {
       title: 'LOWER(email) = ...',
       sql: `-- The index is on email, not on LOWER(email), so it can't be used.
