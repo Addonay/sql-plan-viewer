@@ -6,6 +6,8 @@ estimated rows and cost next to the rows each operator actually produced and
 the work it actually did, so a bad estimate shows up as a red badge exactly
 where it went wrong.
 
+**Try it live: [sql-plan-viewer.vercel.app](https://sql-plan-viewer.vercel.app)**
+
 ![Demo: loading the three slow queries and comparing plans](docs/demo.gif)
 
 - **Parser** for a useful SQL subset: `CREATE TABLE/INDEX`, `INSERT`, `SELECT`
