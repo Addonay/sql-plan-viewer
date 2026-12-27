@@ -27,7 +27,7 @@ where it went wrong.
   planner settings (140 runs, so every plan shape gets exercised) and compared
   against SQLite on every push.
 
-The engine is about 3,000 lines of Zig with no dependencies, and the WebAssembly
+The engine is about 4,000 lines of Zig with no dependencies, and the WebAssembly
 module is under 400 KB.
 
 ## The three slow queries
