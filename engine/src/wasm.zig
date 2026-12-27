@@ -1,0 +1,70 @@
+//! WebAssembly entry points. JavaScript writes SQL into memory from `sqlpv_alloc`,
+//! calls `sqlpv_exec`, then reads `sqlpv_result_len` bytes at `sqlpv_result_ptr`.
+
+const std = @import("std");
+const Engine = @import("engine.zig").Engine;
+const sample = @import("sample.zig");
+
+const gpa = std.heap.wasm_allocator;
+var engine: Engine = undefined;
+var ready = false;
+var result: []const u8 = "";
+
+fn get() *Engine {
+    if (!ready) {
+        engine = Engine.init(gpa);
+        ready = true;
+    }
+    return &engine;
+}
+
+fn setResult(r: anyerror![]const u8) void {
+    result = r catch |err| switch (err) {
+        error.OutOfMemory => "{\"results\":[{\"kind\":\"error\",\"errorKind\":\"memory\",\"message\":\"out of memory\"}]}",
+        else => "{\"results\":[{\"kind\":\"error\",\"errorKind\":\"internal\",\"message\":\"internal error\"}]}",
+    };
+}
+
+export fn sqlpv_alloc(len: usize) ?[*]u8 {
+    const buf = gpa.alloc(u8, len) catch return null;
+    return buf.ptr;
+}
+
+export fn sqlpv_free(ptr: [*]u8, len: usize) void {
+    gpa.free(ptr[0..len]);
+}
+
+export fn sqlpv_exec(ptr: [*]const u8, len: usize) void {
+    setResult(get().execute(ptr[0..len]));
+}
+
+export fn sqlpv_catalog() void {
+    setResult(get().catalogJson());
+}
+
+/// Drops every table and resets settings, then loads the sample shop database.
+export fn sqlpv_load_sample() void {
+    const e = get();
+    e.deinit();
+    engine = Engine.init(gpa);
+    sample.load(&engine, .{}) catch |err| {
+        setResult(err);
+        return;
+    };
+    setResult(e.catalogJson());
+}
+
+export fn sqlpv_reset() void {
+    if (ready) engine.deinit();
+    engine = Engine.init(gpa);
+    ready = true;
+    result = "{}";
+}
+
+export fn sqlpv_result_ptr() [*]const u8 {
+    return result.ptr;
+}
+
+export fn sqlpv_result_len() usize {
+    return result.len;
+}

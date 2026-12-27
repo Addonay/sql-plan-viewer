@@ -1,0 +1,8 @@
+engine/.zig-cache/
+engine/zig-out/
+web/node_modules/
+web/dist/
+web/public/sqlpv.wasm
+*.log
+.DS_Store
+scripts/__pycache__/
