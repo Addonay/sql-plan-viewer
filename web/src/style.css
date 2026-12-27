@@ -986,6 +986,7 @@ textarea:focus-visible,
 }
 
 .zoom {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1024,6 +1025,16 @@ textarea:focus-visible,
   height: 22px;
   background: var(--line);
   margin: 0 4px;
+}
+
+.empty {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 45%;
+  text-align: center;
+  color: var(--muted);
+  pointer-events: none;
 }
 
 .inspector {

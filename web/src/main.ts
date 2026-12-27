@@ -353,6 +353,8 @@ function show(o: Outcome): void {
     $('steps').textContent = '';
     $('estimates').innerHTML = '';
   }
+  $('empty').hidden = !!sel;
+  $('empty').textContent = err ? 'No plan to show: the script stopped at an error.' : 'No SELECT in this script, so there is no plan to show.';
   if (err && err.kind === 'error') {
     setStatus('error', `${err.message}`, true);
   } else if (sel && sel.stopped) {
