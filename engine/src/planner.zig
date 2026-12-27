@@ -19,6 +19,9 @@ pub const Error = error{ PlanError, OutOfMemory };
 
 /// Work charged for one index probe (hashing the key and finding the bucket).
 pub const INDEX_PROBE_COST: f64 = 3;
+/// Work charged for inserting one row into a hash join's table (hash, then store),
+/// so the planner builds on the smaller input.
+pub const HASH_BUILD_COST: f64 = 2;
 /// Added to the cost of a method that a SET option turned off, as PostgreSQL does.
 pub const DISABLE_COST: f64 = 1e9;
 /// Default selectivities when statistics can't say (PostgreSQL uses similar numbers).
@@ -730,7 +733,7 @@ pub const Planner = struct {
         if (lkeys.items.len > 0) {
             p.considered += 1;
             const candidates = @max(1, l.est_rows * r.est_rows * key_sel);
-            var self = r.est_rows + l.est_rows + candidates;
+            var self = HASH_BUILD_COST * r.est_rows + l.est_rows + candidates;
             const disabled = !p.settings.enable_hashjoin;
             if (disabled) self += DISABLE_COST;
             if (base_cost + self < best.?.est_cost) {

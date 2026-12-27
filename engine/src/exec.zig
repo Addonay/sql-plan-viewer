@@ -14,6 +14,7 @@ pub const Error = error{ OutOfMemory, WorkBudgetExceeded, EvalError };
 /// Queries stop after this many row touches so a bad plan can't freeze the tab.
 pub const DEFAULT_WORK_BUDGET: u64 = 40_000_000;
 const PROBE: u64 = @intFromFloat(planner.INDEX_PROBE_COST);
+const HASH_BUILD: u64 = @intFromFloat(planner.HASH_BUILD_COST);
 
 // ------------------------------------------------------------ expressions
 
@@ -349,7 +350,7 @@ pub const Executor = struct {
                     op.opened = true;
                     n.loops += 1;
                     while (try x.next(op.right.?)) |r| {
-                        try x.charge(n, 1);
+                        try x.charge(n, HASH_BUILD);
                         const ks = try x.evalKeys(n.right_keys, r);
                         if (keysHaveNull(ks)) continue;
                         const id: u32 = @intCast(op.rows.items.len);

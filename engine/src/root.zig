@@ -9,7 +9,13 @@ pub const exec = @import("exec.zig");
 pub const json = @import("json.zig");
 pub const engine = @import("engine.zig");
 pub const Engine = engine.Engine;
+pub const sample = @import("sample.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test {
+    _ = @import("tests.zig");
+    _ = @import("sample.zig");
 }
