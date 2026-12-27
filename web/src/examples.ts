@@ -46,7 +46,7 @@ export const GUIDED: Guided[] = [
     slow: JOIN_ORDER,
     fixed: `ANALYZE customers;\n\n${JOIN_ORDER}`,
     slowText:
-      'The statistics on customers are from when the table held 400 rows, almost all in Germany. The planner expects 37,800 German customers; 1,312 match. Expecting so many, it hashes all 120,130 items instead of looking up the few it needs.',
+      'The statistics on customers are from when the table held 400 rows, almost all in Germany. The planner expects 37,800 German customers; 1,312 match. Expecting so many, it reads all 30,000 orders and all 120,130 items instead of looking up the few it needs.',
     fixedText:
       'Fresh statistics put the estimate at exactly 1,312. The planner now starts from those customers, looks up their 926 orders by index, and fetches only the 3,697 items in them.',
   },

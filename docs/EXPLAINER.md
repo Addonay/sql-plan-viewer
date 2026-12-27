@@ -1,91 +1,86 @@
 # Three classic slow queries
 
-Each of these runs on the sample shop database that the app loads: 3,000
-customers, 400 products, 30,000 orders and 90,386 order items, generated with a
-fixed seed so the numbers below are the ones you will see. "Work" is the
-executor's count of row touches; "cost" is the planner's prediction of the same
-thing (see the README for exactly what counts).
+These are the guided examples in the app. Each has a slow version and a fixed
+one, and each runs on a freshly generated demo database, so the numbers below
+are the ones you will see. "Row touches" is the executor's count of work; the
+planner's cost predicts the same unit (the README says exactly what counts).
 
-All three can be loaded from the "Three slow queries" section of the app.
-
-## 1. The join order that touches 13 times more rows
+## 1. Bad join order (northwind.db)
 
 ```sql
-SELECT COUNT(*)
-FROM order_items oi
-JOIN orders o    ON oi.order_id = o.id
-JOIN customers c ON o.customer_id = c.id
-JOIN products p  ON p.id = oi.product_id
-WHERE c.country = 'Ghana' AND p.category = 'Phones';
+SELECT o.order_id, d.product_id, d.quantity
+FROM order_details d
+JOIN orders o USING (order_id)
+JOIN customers c USING (customer_id)
+WHERE c.country = 'Germany';
 ```
 
-| | Plan | Work |
-|---|---|---|
-| `SET join_reorder = off` | order_items ⋈ orders ⋈ customers ⋈ products, all hash joins | 443,001 |
-| `SET join_reorder = on` | customers → index into orders → index into order_items, hash with products | 33,189 |
+The statistics on `customers` were taken when the table held its first 400
+rows, and those early customers were almost all German. The table has since
+grown to 40,000 rows, so the planner expects 37,800 German customers. Only
+1,312 match.
 
-In written order, the first join pairs all 90,386 order items with all 30,000
-orders before any filter applies, and the 90,386-row result is carried through
-two more hash joins only to be thrown away.
-
-With reordering on, the planner runs dynamic programming over every subset of
-the four tables (110 candidate plans). Starting from the 290 Ghanaian customers,
-each step probes an index with a few hundred keys. The Join search tab lists the
-cheapest plan for each subset; the final plan is built from the best smaller
-ones.
-
-## 2. The function that hides an index
-
-```sql
--- slow
-SELECT o.id, o.order_date, o.total
-FROM customers c JOIN orders o ON o.customer_id = c.id
-WHERE LOWER(c.email) = 'pendo.hassan1203@example.com';
-
--- fast
-... WHERE c.email = 'pendo.hassan1203@example.com';
-```
-
-| | Customers access | Work |
-|---|---|---|
-| `LOWER(c.email) = …` | Seq Scan, 3,000 rows lower-cased | 3,017 |
-| `c.email = …` | Index Scan on `customers_email`, 1 row | 21 |
-
-The index is on `email`, not on `LOWER(email)`, so it can't answer a test on the
-expression. The estimate suffers as well: there are no statistics for an
-expression, so the planner falls back to a fixed 0.5% guess (15 customers, then
-150 orders) where the truth is 1 customer and 7 orders. Real databases fix both
-with an index on the expression. Here the emails are already stored in lower
-case, so the fix is to compare the column.
-
-## 3. Correlated columns that fool the estimator
-
-```sql
-SELECT p.category, COUNT(*)
-FROM customers c
-JOIN orders o       ON o.customer_id = c.id
-JOIN order_items oi ON oi.order_id = o.id
-JOIN products p     ON p.id = oi.product_id
-WHERE c.city = 'Nairobi' AND c.country = 'Kenya'
-  AND c.currency = 'KES' AND c.region = 'East Africa'
-GROUP BY p.category;
-```
-
-| | Customers estimate | Join into products | Work |
+| | Plan | Germany estimate | Row touches |
 |---|---|---|---|
-| Independence assumed | 16 (actual 393) | Index Nested Loop, 11,043 probes | 84,933 |
-| `CREATE STATISTICS ON customers (city, country, currency, region)` | 393 (exact) | Hash Join | 64,047 |
+| Slow | customers hash-joined with all 30,000 orders, then all 120,130 items | 37,800 (28.8× high) | 381,744 |
+| `ANALYZE customers;` first | customers → index into orders → index into order_details | 1,312 (exact) | 71,141 |
 
-Each predicate alone is estimated well: 13% of customers live in Nairobi and 27%
-are in Kenya. Multiplying four such fractions assumes the columns are unrelated,
-but the city decides the other three, so the estimate is 25 times too low.
+Believing that most orders belong to German customers, the planner sees no point
+in looking orders up one at a time: hashing everything looks cheaper. Fresh
+statistics make the filter selective again, and the plan becomes two index
+nested loops that touch 926 orders and 3,697 items. That is 81% fewer row
+touches for the same 3,697 rows.
 
-That error flows up the tree. Every join above the scan inherits it: the planner
-expects about 476 order items to reach `products`, so probing its primary key
-per row looks cheap. 11,043 arrive, and the probes cost 44,172 touches.
+## 2. A hidden index (hospital.db)
 
-`CREATE STATISTICS` measures functional dependencies between the listed columns
-(here city → country has degree 1.0). The estimator then uses PostgreSQL's
-dependency formula, `P(a, b) = P(a) · (d + (1 − d) · P(b))`, instead of plain
-multiplication. The estimate becomes exact and the planner switches to a hash
-join on the 400-row products table.
+```sql
+SELECT p.last_name, d.specialty
+FROM admissions a
+JOIN patients p USING (patient_id)
+JOIN doctors d ON d.doctor_id = a.attending_doctor_id
+WHERE strftime('%Y', a.admission_date) = '2018';
+```
+
+`admission_date` has an index and a histogram, but the planner can't see
+through `strftime`. It reads all 17,000 admissions and has to guess the
+selectivity, so it expects 85 rows where 1,327 match (15.6× low).
+
+Writing the same condition as a range on the column itself fixes both problems:
+
+```sql
+WHERE a.admission_date >= '2018-01-01'
+  AND a.admission_date <  '2019-01-01'
+```
+
+The planner now scans just that range of the `admission_date` index, and the
+histogram puts the estimate at 1,360. Row touches drop from 31,678 to 19,990
+(37% fewer). Each fetch through an index costs 4 row touches, against 1 for a
+row read in sequence, which is why the saving is smaller than the 17,000 to
+1,327 drop in rows read.
+
+## 3. Duplicate rows (northwind.db)
+
+```sql
+SELECT DISTINCT o.order_id
+FROM orders o
+JOIN order_details d USING (order_id)
+WHERE d.quantity > 0;
+```
+
+The question is "which orders have an item?", one row per order. The join
+answers a different question, one row per item, and produces 120,130 rows that
+`DISTINCT` then has to cut back to 30,000.
+
+```sql
+SELECT o.order_id
+FROM orders o
+WHERE EXISTS (
+  SELECT 1 FROM order_details d
+  WHERE d.order_id = o.order_id AND d.quantity > 0
+);
+```
+
+`EXISTS` is planned as a semi join: for each order, one probe of the
+`order_details_order_id` index, stopping at the first qualifying item. Nothing
+is duplicated, so nothing needs removing. Row touches fall from 690,650 to
+300,000 (57% fewer). `NOT EXISTS` is planned the same way, as an anti join.

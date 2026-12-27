@@ -5,7 +5,7 @@ import * as d3 from 'd3';
 import type { PlanNode } from './types';
 import { icon } from './icons';
 
-export const CARD_W = 264;
+export const CARD_W = 284;
 export const CARD_H = 142;
 const GAP_X = 56;
 const GAP_Y = 84;
@@ -41,7 +41,19 @@ export interface Step {
   children: Step[];
 }
 
-const stripAlias = (s: string) => s.replace(/\b[a-z_][a-z0-9_]*\.([a-z_])/gi, '$1');
+/** Drops table aliases (c.country → country), leaving quoted strings alone. */
+const stripAlias = (s: string) =>
+  s
+    .split(/('(?:[^']|'')*')/)
+    .map((part, i) => (i % 2 ? part : part.replace(/\b[a-z_][a-z0-9_]*\.([a-z_])/gi, '$1')))
+    .join('');
+
+/** A filter as the card shows it: "Germany" for country = 'Germany', the rest as written. */
+function shortFilter(f: string): string {
+  const s = stripAlias(f).replace(/\b(STRFTIME|LOWER|UPPER|LENGTH|SUBSTR|COALESCE|ROUND|ABS)\(/g, (m) => m.toLowerCase());
+  const eq = /^\(?\w+ = '([^']*)'\)?$/.exec(s);
+  return eq ? eq[1] : s;
+}
 
 function childRole(parent: PlanNode | undefined, index: number): string {
   if (!parent) return '';
@@ -66,7 +78,7 @@ export function toSteps(n: PlanNode, indexColumn: (index: string) => string, par
     case 'Seq Scan':
       step.name = 'Table scan';
       step.kind = 'scan';
-      step.line = n.filter ? `${table} · ${stripAlias(n.filter)}` : table;
+      step.line = n.filter ? `${table} · ${shortFilter(n.filter)}` : table;
       break;
     case 'Index Scan': {
       step.name = n.method === 'range' ? 'Index range scan' : 'Index lookup';
