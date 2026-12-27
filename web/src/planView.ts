@@ -5,9 +5,9 @@ import * as d3 from 'd3';
 import type { PlanNode } from './types';
 
 const CARD_W = 268;
-const CARD_H = 132;
+const CARD_H = 124;
 const GAP_X = 36;
-const GAP_Y = 62;
+const GAP_Y = 46;
 
 export function fmt(n: number): string {
   if (!isFinite(n)) return '–';
@@ -78,8 +78,9 @@ export class PlanView {
       .attr('viewBox', '0 0 10 10')
       .attr('refX', 5)
       .attr('refY', 5)
-      .attr('markerWidth', 6)
-      .attr('markerHeight', 6)
+      .attr('markerUnits', 'userSpaceOnUse')
+      .attr('markerWidth', 11)
+      .attr('markerHeight', 11)
       .attr('orient', 'auto-start-reverse')
       .append('path')
       .attr('d', 'M 0 0 L 10 5 L 0 10 z')
@@ -202,7 +203,8 @@ export class PlanView {
     if (!w || !h) return;
     const { x0, y0, x1, y1 } = this.bounds;
     const pad = 24;
-    const k = Math.min(1, (w - pad * 2) / (x1 - x0), (h - pad * 2) / (y1 - y0));
+    // Shrink to fit, but not below a readable size: big plans can be panned.
+    const k = Math.max(0.62, Math.min(1, (w - pad * 2) / (x1 - x0), (h - pad * 2) / (y1 - y0)));
     const tx = w / 2 - ((x0 + x1) / 2) * k;
     const ty = pad - y0 * k;
     this.svg.call(this.zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(k));

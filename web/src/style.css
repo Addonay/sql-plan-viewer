@@ -164,6 +164,9 @@ textarea#sql {
   padding: 12px;
   font: 13px/1.55 var(--mono);
   tab-size: 2;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 
 textarea#sql:focus {
@@ -332,7 +335,7 @@ textarea#sql:focus {
 }
 
 .plan {
-  height: 560px;
+  height: 660px;
   background:
     radial-gradient(circle at 1px 1px, #1f2730 1px, transparent 0) 0 0 / 22px 22px,
     #0b0f13;

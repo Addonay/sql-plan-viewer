@@ -151,7 +151,7 @@ function renderSearch(r: SelectResult | null) {
         `<tr class="${e.tables.length === n ? 'final' : ''}"><td>${e.tables.map(escapeHtml).join(' ⋈ ')}</td><td class="num">${fmt(e.estRows)}</td><td class="num">${fmt(e.estCost)}</td><td>${escapeHtml(e.op)}</td></tr>`,
     )
     .join('');
-  host.innerHTML = `<p class="muted">${escapeHtml(r.strategy)}. ${r.plansConsidered.toLocaleString('en-US')} candidate plans costed. Each line is the cheapest plan found for that set of tables; the planner builds bigger sets out of the best smaller ones.</p>
+  host.innerHTML = `<p class="muted">Search strategy: ${escapeHtml(r.strategy)}. ${r.plansConsidered.toLocaleString('en-US')} candidate plans costed. Each line is the cheapest plan found for that set of tables; the planner builds bigger sets out of the best smaller ones.</p>
     <div class="table-wrap"><table class="grid"><thead><tr><th>Tables</th><th>Est. rows</th><th>Est. cost</th><th>Top operator</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
