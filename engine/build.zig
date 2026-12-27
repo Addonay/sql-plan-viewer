@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const mod = b.addModule("sqlpv", .{
+    const mod = b.addModule("rowtrace", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
 
     // Native command line tool (used by the SQLite comparison script).
     const cli = b.addExecutable(.{
-        .name = "sqlpv",
+        .name = "rowtrace",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/cli.zig"),
             .target = target,
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
 
     // WebAssembly module for the browser.
     const wasm = b.addExecutable(.{
-        .name = "sqlpv",
+        .name = "rowtrace",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wasm.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),

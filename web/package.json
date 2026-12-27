@@ -1,10 +1,10 @@
 {
-  "name": "sql-plan-viewer-web",
+  "name": "rowtrace-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "wasm": "cd ../engine && zig build wasm -Doptimize=fast && cp zig-out/wasm/sqlpv.wasm ../web/public/sqlpv.wasm",
+    "wasm": "cd ../engine && zig build wasm -Doptimize=fast && cp zig-out/wasm/rowtrace.wasm ../web/public/rowtrace.wasm",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

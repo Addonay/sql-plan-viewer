@@ -1,4 +1,4 @@
-//! sqlpv: a small SQL engine whose planner you can watch.
+//! rowtrace: a small SQL engine whose planner you can watch.
 
 pub const value = @import("value.zig");
 pub const ast = @import("ast.zig");

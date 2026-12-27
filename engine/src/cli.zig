@@ -1,5 +1,5 @@
 //! Native command line: reads SQL from stdin and prints the JSON result.
-//!   sqlpv [--sample] [--dump] [--catalog]
+//!   rowtrace [--sample] [--dump] [--catalog]
 //! --sample loads the sample shop database first; --dump prints the database as
 //! SQL instead of running anything; --catalog prints tables and statistics.
 

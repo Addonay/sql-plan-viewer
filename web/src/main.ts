@@ -257,7 +257,7 @@ function setupTabs() {
 
 async function main() {
   statusEl.textContent = 'Loading engine…';
-  engine = await Engine.load(`${import.meta.env.BASE_URL}sqlpv.wasm`);
+  engine = await Engine.load(`${import.meta.env.BASE_URL}rowtrace.wasm`);
   statusEl.textContent = 'Generating sample data…';
   await new Promise((r) => setTimeout(r, 0));
   renderCatalog($('catalog'), engine.loadSample());

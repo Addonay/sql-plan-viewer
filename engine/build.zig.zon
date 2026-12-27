@@ -1,7 +1,7 @@
 .{
-    .name = .sqlpv,
+    .name = .rowtrace,
     .version = "0.1.0",
-    .fingerprint = 0x7c47354024604d88,
+    .fingerprint = 0x17f76a4d872ccccb,
     .minimum_zig_version = "0.17.0",
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

@@ -6,7 +6,7 @@ can produce (hash joins, index nested loops, plain nested loops, written join
 order) is checked against SQLite's answer. A plan that hits the work budget is
 reported as skipped, not failed.
 
-Usage: python3 scripts/compare_sqlite.py [path/to/sqlpv]
+Usage: python3 scripts/compare_sqlite.py [path/to/rowtrace]
 """
 
 import json
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "engine" / "zig-out" / "bin" / "sqlpv"
+BIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "engine" / "zig-out" / "bin" / "rowtrace"
 
 QUERIES = [
     "SELECT COUNT(*) FROM customers",

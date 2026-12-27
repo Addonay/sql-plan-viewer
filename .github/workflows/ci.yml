@@ -30,8 +30,8 @@ jobs:
         working-directory: engine
         run: |
           $ZIG build wasm
-          if ! cmp -s zig-out/wasm/sqlpv.wasm ../web/public/sqlpv.wasm; then
-            echo "web/public/sqlpv.wasm is stale: run 'npm run wasm' in web/ and commit it" >&2
+          if ! cmp -s zig-out/wasm/rowtrace.wasm ../web/public/rowtrace.wasm; then
+            echo "web/public/rowtrace.wasm is stale: run 'npm run wasm' in web/ and commit it" >&2
             exit 1
           fi
 

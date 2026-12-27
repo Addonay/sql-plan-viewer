@@ -1,4 +1,4 @@
-# sql-plan-viewer
+# rowtrace
 
 **A small SQL database, written in Zig and compiled to WebAssembly, whose query
 planner you can watch.** Every query draws its plan tree with the planner's
@@ -6,7 +6,7 @@ estimated rows and cost next to the rows each operator actually produced and
 the work it actually did, so a bad estimate shows up as a red badge exactly
 where it went wrong.
 
-**Try it live: [sql-plan-viewer.vercel.app](https://sql-plan-viewer.vercel.app)**
+**Try it live: [rowtrace.vercel.app](https://rowtrace.vercel.app)**
 
 ![Demo: loading the three slow queries and comparing plans](docs/demo.gif)
 
@@ -91,16 +91,16 @@ cd engine && zig build test --summary all
 zig build -Doptimize=fast && python3 ../scripts/compare_sqlite.py
 
 # Query the sample database from the command line
-echo "SELECT country, COUNT(*) FROM customers GROUP BY country;" | ./zig-out/bin/sqlpv --sample
+echo "SELECT country, COUNT(*) FROM customers GROUP BY country;" | ./zig-out/bin/rowtrace --sample
 
-# Web app (uses the committed web/public/sqlpv.wasm)
+# Web app (uses the committed web/public/rowtrace.wasm)
 cd ../web && npm install && npm run dev
 
 # After changing the engine, rebuild the WebAssembly module
 npm run wasm
 ```
 
-The build is reproducible: CI rebuilds `sqlpv.wasm` and fails if it differs
+The build is reproducible: CI rebuilds `rowtrace.wasm` and fails if it differs
 from the committed file.
 
 ## Layout

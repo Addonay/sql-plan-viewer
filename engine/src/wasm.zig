@@ -1,5 +1,5 @@
-//! WebAssembly entry points. JavaScript writes SQL into memory from `sqlpv_alloc`,
-//! calls `sqlpv_exec`, then reads `sqlpv_result_len` bytes at `sqlpv_result_ptr`.
+//! WebAssembly entry points. JavaScript writes SQL into memory from `rowtrace_alloc`,
+//! calls `rowtrace_exec`, then reads `rowtrace_result_len` bytes at `rowtrace_result_ptr`.
 
 const std = @import("std");
 const Engine = @import("engine.zig").Engine;
@@ -25,25 +25,25 @@ fn setResult(r: anyerror![]const u8) void {
     };
 }
 
-export fn sqlpv_alloc(len: usize) ?[*]u8 {
+export fn rowtrace_alloc(len: usize) ?[*]u8 {
     const buf = gpa.alloc(u8, len) catch return null;
     return buf.ptr;
 }
 
-export fn sqlpv_free(ptr: [*]u8, len: usize) void {
+export fn rowtrace_free(ptr: [*]u8, len: usize) void {
     gpa.free(ptr[0..len]);
 }
 
-export fn sqlpv_exec(ptr: [*]const u8, len: usize) void {
+export fn rowtrace_exec(ptr: [*]const u8, len: usize) void {
     setResult(get().execute(ptr[0..len]));
 }
 
-export fn sqlpv_catalog() void {
+export fn rowtrace_catalog() void {
     setResult(get().catalogJson());
 }
 
 /// Drops every table and resets settings, then loads the sample shop database.
-export fn sqlpv_load_sample() void {
+export fn rowtrace_load_sample() void {
     const e = get();
     e.deinit();
     engine = Engine.init(gpa);
@@ -54,17 +54,17 @@ export fn sqlpv_load_sample() void {
     setResult(e.catalogJson());
 }
 
-export fn sqlpv_reset() void {
+export fn rowtrace_reset() void {
     if (ready) engine.deinit();
     engine = Engine.init(gpa);
     ready = true;
     result = "{}";
 }
 
-export fn sqlpv_result_ptr() [*]const u8 {
+export fn rowtrace_result_ptr() [*]const u8 {
     return result.ptr;
 }
 
-export fn sqlpv_result_len() usize {
+export fn rowtrace_result_len() usize {
     return result.len;
 }
