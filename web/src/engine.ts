@@ -1,6 +1,6 @@
 // Thin wrapper around the Zig engine compiled to WebAssembly.
 
-import type { CatalogInfo, StatementResult } from './types';
+import type { CatalogInfo, DatabaseName, StatementResult } from './types';
 
 interface Exports {
   memory: WebAssembly.Memory;
@@ -8,7 +8,7 @@ interface Exports {
   rowtrace_free(ptr: number, len: number): void;
   rowtrace_exec(ptr: number, len: number): void;
   rowtrace_catalog(): void;
-  rowtrace_load_sample(): void;
+  rowtrace_load_sample(which: number): void;
   rowtrace_reset(): void;
   rowtrace_result_ptr(): number;
   rowtrace_result_len(): number;
@@ -44,8 +44,9 @@ export class Engine {
     return { results: JSON.parse(this.result()).results, ms };
   }
 
-  loadSample(): CatalogInfo {
-    this.x.rowtrace_load_sample();
+  /** Replaces everything with a freshly generated demo database. */
+  loadSample(db: DatabaseName): CatalogInfo {
+    this.x.rowtrace_load_sample(db === 'hospital' ? 1 : 0);
     return JSON.parse(this.result());
   }
 

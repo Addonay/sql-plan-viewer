@@ -26,6 +26,8 @@ jobs:
           npx playwright install --with-deps chromium
           node scripts/record-demo.mjs "$RUNNER_TEMP/demo"
       - name: Push to demo-assets
+        # Push whatever was captured, even if the page logged errors.
+        if: success() || failure()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -27,45 +27,79 @@ const server = createServer(async (req, res) => {
   }
 }).listen(4317);
 
+const errors = [];
 const browser = await chromium.launch();
-const page = await browser.newPage({ viewport: { width: 1280, height: 930 }, deviceScaleFactor: 1 });
-page.on('pageerror', (e) => console.error('page error:', e.message));
-page.on('console', (m) => m.type() === 'error' && console.error('console:', m.text()));
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+page.on('pageerror', (e) => errors.push(`page error: ${e.message}`));
+page.on('console', (m) => m.type() === 'error' && errors.push(`console: ${m.text()}`));
 await page.goto('http://localhost:4317/');
 await page.waitForSelector('.card', { timeout: 30000 });
 await page.waitForTimeout(600);
 
 let n = 0;
 const frames = []; // [file, seconds]
-async function shot(name, hold = 1) {
+const report = [];
+async function shot(name, hold = 1, gif = true) {
   const file = join(out, 'frames', `${String(n++).padStart(2, '0')}-${name}.png`);
   await page.screenshot({ path: file });
-  frames.push([file, hold]);
+  if (gif) frames.push([file, hold]);
+  report.push({
+    name,
+    steps: await page.textContent('#steps'),
+    status: await page.textContent('#status'),
+    estimates: await page.textContent('#estimates'),
+    guided: (await page.textContent('#guided'))?.replace(/\s+/g, ' ').trim(),
+  });
   console.log('captured', file);
 }
 
-await shot('start', 3);
-for (const [id, label] of [['join-order', 'join'], ['correlation', 'corr'], ['non-sargable', 'func']]) {
-  await page.click(`button[data-ch="${id}"][data-v="slow"]`);
-  await page.waitForTimeout(900);
-  await shot(`${label}-slow`, 4);
-  await page.click(`button[data-ch="${id}"][data-v="fast"]`);
-  await page.waitForTimeout(900);
-  await shot(`${label}-fast`, 4);
+async function settle() {
+  await page.waitForTimeout(700);
 }
-await page.click('.card.sev-bad, .card.sev-warn, .card');
+
+await shot('bad-join-order-slow', 4);
+await page.screenshot({ path: join(out, 'screenshot.png') });
+await page.click('#mode [data-mode="fixed"]');
+await settle();
+await shot('bad-join-order-fixed', 4);
+for (const name of ['hidden-index', 'duplicate-rows']) {
+  await page.click('#next');
+  await settle();
+  await shot(`${name}-slow`, 4);
+  await page.click('#mode [data-mode="fixed"]');
+  await settle();
+  await shot(`${name}-fixed`, 4);
+}
+await page.click('.card');
 await page.waitForTimeout(300);
 await shot('inspector', 3);
-await page.click('button[data-tab="search"]');
+await page.click('#status');
+await page.waitForTimeout(300);
+await shot('results', 3);
+await page.click('#drawer-close');
+await page.click('#examples-btn');
 await page.waitForTimeout(200);
-await page.locator('.right > .panel').last().screenshot({ path: join(out, 'frames', 'search-tab.png') });
-await page.screenshot({ path: join(out, 'screenshot.png') });
-
-// The explainer section, for the README.
-await page.locator('#explainer').screenshot({ path: join(out, 'frames', 'explainer.png') });
+await shot('examples-menu', 2, false);
+await page.keyboard.press('Escape');
+await page.click('#schema-btn');
+await page.waitForTimeout(200);
+await shot('schema', 2, false);
+await page.keyboard.press('Escape');
+await page.click('#db-btn');
+await page.waitForTimeout(200);
+await shot('database-menu', 2, false);
+await page.keyboard.press('Escape');
+await page.setViewportSize({ width: 820, height: 1100 });
+await page.waitForTimeout(400);
+await shot('narrow', 1, false);
 
 await browser.close();
 server.close();
+await writeFile(join(out, 'report.json'), JSON.stringify({ errors, report }, null, 2));
+if (errors.length) {
+  console.error(errors.join('\n'));
+  process.exitCode = 1;
+}
 
 // Encode the GIF in plain JavaScript (no ffmpeg needed).
 const gif = GIFEncoder();

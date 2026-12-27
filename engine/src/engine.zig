@@ -425,6 +425,7 @@ pub const Engine = struct {
             try w.field("name", t.name);
             try w.field("rows", t.rows.items.len);
             try w.field("analyzed", t.stats != null);
+            try w.field("statsRows", t.stats_rows);
             try w.key("indexes");
             try w.beginArray();
             for (t.indexes.items) |ix| {

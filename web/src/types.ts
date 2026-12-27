@@ -1,7 +1,12 @@
+export type DatabaseName = 'northwind' | 'hospital';
+
 export type Cell = number | string | null;
 
 export interface PlanNode {
   op: string;
+  /** 'hash' | 'nested' | 'index' for joins, 'equality' | 'range' for index scans. */
+  method?: string;
+  table?: string;
   detail: string;
   filter: string;
   estRows: number;
@@ -78,6 +83,8 @@ export interface TableInfo {
   name: string;
   rows: number;
   analyzed: boolean;
+  /** Row count when ANALYZE last ran; differs from rows when statistics are stale. */
+  statsRows: number;
   indexes: { name: string; column: string }[];
   columns: ColumnInfo[];
   dependencies: { from: string; to: string; degree: number }[];

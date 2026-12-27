@@ -1,171 +1,175 @@
-import type { Settings } from './types';
+import type { DatabaseName } from './types';
 
-export interface Example {
-  title: string;
-  sql: string;
-  settings?: Partial<Settings>;
+export interface DatabaseInfo {
+  name: DatabaseName;
+  file: string;
+  blurb: string;
 }
 
-export const DEFAULT_SETTINGS: Settings = {
-  join_reorder: true,
-  enable_hashjoin: true,
-  enable_nestloop: true,
-  enable_indexscan: true,
-  extended_stats: true,
-};
+export const DATABASES: DatabaseInfo[] = [
+  { name: 'northwind', file: 'northwind.db', blurb: 'Customers, orders and items' },
+  { name: 'hospital', file: 'hospital.db', blurb: 'Patients, admissions and doctors' },
+];
 
-export const EXAMPLES: Example[] = [
+export function dbFile(db: DatabaseName): string {
+  return DATABASES.find((d) => d.name === db)!.file;
+}
+
+/** A slow query, the fix, and what happened in each. The numbers in the text come
+ * from the engine itself: every run is deterministic on a freshly loaded database. */
+export interface Guided {
+  title: string;
+  db: DatabaseName;
+  slow: string;
+  fixed: string;
+  slowText: string;
+  fixedText: string;
+}
+
+const JOIN_ORDER = `SELECT o.order_id, d.product_id,
+       d.quantity
+FROM order_details d
+JOIN orders o USING (order_id)
+JOIN customers c USING (customer_id)
+WHERE c.country = 'Germany';`;
+
+const HOSPITAL_SELECT = `SELECT p.last_name, d.specialty
+FROM admissions a
+JOIN patients p USING (patient_id)
+JOIN doctors d
+  ON d.doctor_id = a.attending_doctor_id`;
+
+export const GUIDED: Guided[] = [
   {
-    title: 'Revenue by category in Ghana',
+    title: 'Bad join order',
+    db: 'northwind',
+    slow: JOIN_ORDER,
+    fixed: `ANALYZE customers;\n\n${JOIN_ORDER}`,
+    slowText:
+      'The statistics on customers are from when the table held 400 rows, almost all in Germany. The planner expects 37,800 German customers; 1,312 match. Expecting so many, it hashes all 120,130 items instead of looking up the few it needs.',
+    fixedText:
+      'Fresh statistics put the estimate at exactly 1,312. The planner now starts from those customers, looks up their 926 orders by index, and fetches only the 3,697 items in them.',
+  },
+  {
+    title: 'A hidden index',
+    db: 'hospital',
+    slow: `${HOSPITAL_SELECT}
+WHERE strftime('%Y', a.admission_date)
+      = '2018';`,
+    fixed: `${HOSPITAL_SELECT}
+WHERE a.admission_date >= '2018-01-01'
+  AND a.admission_date <  '2019-01-01';`,
+    slowText:
+      'Extracting the year hides admission_date from its index, and the planner can only guess how many rows match. It expects 85 admissions, finds 1,327, and reads all 17,000 to get them.',
+    fixedText:
+      'A plain date range can use the admission_date index and its histogram. The planner expects 1,360 admissions, close to the real 1,327, and reads only those.',
+  },
+  {
+    title: 'Duplicate rows',
+    db: 'northwind',
+    slow: `SELECT DISTINCT o.order_id
+FROM orders o
+JOIN order_details d USING (order_id)
+WHERE d.quantity > 0;`,
+    fixed: `SELECT o.order_id
+FROM orders o
+WHERE EXISTS (
+  SELECT 1
+  FROM order_details d
+  WHERE d.order_id = o.order_id
+    AND d.quantity > 0
+);`,
+    slowText:
+      'The query needs one row per order, but the join makes one row per item: 120,130 of them. DISTINCT then throws away 90,130 duplicates to get back to 30,000 orders.',
+    fixedText:
+      'EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup.',
+  },
+];
+
+export interface Query {
+  title: string;
+  db: DatabaseName;
+  sql: string;
+}
+
+export const MORE: Query[] = [
+  {
+    title: 'Revenue by product category',
+    db: 'northwind',
     sql: `SELECT p.category, COUNT(*) AS items,
-       ROUND(SUM(oi.quantity * oi.unit_price), 2) AS revenue
-FROM customers c
-JOIN orders o       ON o.customer_id = c.id
-JOIN order_items oi ON oi.order_id = o.id
-JOIN products p     ON p.id = oi.product_id
-WHERE c.country = 'Ghana'
+       ROUND(SUM(d.quantity * d.unit_price), 2) AS revenue
+FROM order_details d
+JOIN products p USING (product_id)
 GROUP BY p.category
 ORDER BY revenue DESC;`,
   },
   {
-    title: 'Top customers by spend',
-    sql: `SELECT c.name, c.city, COUNT(*) AS orders, ROUND(SUM(o.total), 2) AS spend
-FROM orders o JOIN customers c ON c.id = o.customer_id
-WHERE o.status = 'delivered'
-GROUP BY c.name, c.city
-ORDER BY spend DESC
-LIMIT 10;`,
+    title: 'Customer by email (index lookup)',
+    db: 'northwind',
+    sql: `SELECT * FROM customers
+WHERE email = 'kofi.wekesa3@example.com';`,
   },
   {
-    title: 'One customer by id (index scan)',
-    sql: `SELECT * FROM customers WHERE id = 1203;`,
+    title: 'Same lookup through LOWER()',
+    db: 'northwind',
+    sql: `-- The index is on email, not LOWER(email),
+-- so this reads the whole table.
+SELECT * FROM customers
+WHERE LOWER(email) = 'kofi.wekesa3@example.com';`,
   },
   {
-    title: 'Skew: popular vs rare products',
-    sql: `-- Product ids are skewed: low ids sell far more.
--- The most-common-value list catches product 1; the histogram handles ranges.
-SELECT p.name, COUNT(*) AS sold
-FROM order_items oi JOIN products p ON p.id = oi.product_id
-WHERE oi.product_id < 5
-GROUP BY p.name
-ORDER BY sold DESC;`,
-  },
-  {
-    title: 'Five-way join with a self join',
+    title: 'Orders with no large items (anti join)',
+    db: 'northwind',
     sql: `SELECT COUNT(*)
-FROM orders o1
-JOIN orders o2       ON o2.customer_id = o1.customer_id AND o2.id > o1.id
-JOIN customers c     ON c.id = o1.customer_id
-JOIN order_items oi  ON oi.order_id = o2.id
-JOIN products p      ON p.id = oi.product_id
-WHERE c.tier = 'gold' AND c.signup_year = 2025 AND p.category = 'Laptops';`,
+FROM orders o
+WHERE NOT EXISTS (
+  SELECT 1 FROM order_details d
+  WHERE d.order_id = o.order_id
+    AND d.quantity > 3
+);`,
+  },
+  {
+    title: 'Hash joins switched off',
+    db: 'northwind',
+    sql: `-- Settings work like PostgreSQL's enable_* flags:
+-- a switched-off method costs a fortune, so the
+-- planner avoids it when it has another way.
+SET enable_hashjoin = off;
+SELECT COUNT(*)
+FROM orders o
+JOIN order_details d USING (order_id);`,
   },
   {
     title: 'Plan only (EXPLAIN)',
+    db: 'northwind',
     sql: `EXPLAIN SELECT c.region, COUNT(*)
-FROM customers c JOIN orders o ON o.customer_id = c.id
+FROM customers c
+JOIN orders o USING (customer_id)
 GROUP BY c.region;`,
   },
-];
-
-export interface Chapter {
-  id: string;
-  title: string;
-  lede: string;
-  slow: Example;
-  fast: Example;
-  body: string[];
-}
-
-export const CHAPTERS: Chapter[] = [
   {
-    id: 'join-order',
-    title: '1. The join order that touches 13 times more rows',
-    lede: 'Same query, same answer. Written order joins the two biggest tables first; the planner starts from the 290 Ghanaian customers instead.',
-    slow: {
-      title: 'Written order',
-      settings: { join_reorder: false },
-      sql: `-- join_reorder = off: tables are joined in the order they are written.
-SELECT COUNT(*)
-FROM order_items oi
-JOIN orders o    ON oi.order_id = o.id
-JOIN customers c ON o.customer_id = c.id
-JOIN products p  ON p.id = oi.product_id
-WHERE c.country = 'Ghana' AND p.category = 'Phones';`,
-    },
-    fast: {
-      title: 'Planner picks the order',
-      settings: { join_reorder: true },
-      sql: `-- join_reorder = on: dynamic programming over every subset of tables.
-SELECT COUNT(*)
-FROM order_items oi
-JOIN orders o    ON oi.order_id = o.id
-JOIN customers c ON o.customer_id = c.id
-JOIN products p  ON p.id = oi.product_id
-WHERE c.country = 'Ghana' AND p.category = 'Phones';`,
-    },
-    body: [
-      'In written order, the first join pairs all 90,000 order items with all 30,000 orders before a single filter applies. Every row after that is carried through two more hash joins, only to be thrown away at the end.',
-      'With reordering on, the planner considers every subset of the four tables. Starting from the filtered customers, each step probes an index with a few hundred keys, and the work drops from about 440,000 row touches to about 33,000.',
-      'Look at the Join search tab: each line is the cheapest plan the planner found for that subset of tables. Its final pick is just the cheapest plan for the full set.',
-    ],
+    title: 'Busiest specialties',
+    db: 'hospital',
+    sql: `SELECT d.specialty, COUNT(*) AS admissions,
+       ROUND(AVG(a.days), 1) AS avg_days
+FROM admissions a
+JOIN doctors d ON d.doctor_id = a.attending_doctor_id
+GROUP BY d.specialty
+ORDER BY admissions DESC;`,
   },
   {
-    id: 'non-sargable',
-    title: '2. The function that hides an index',
-    lede: 'Wrapping an indexed column in a function forces a full scan of customers (3,017 row touches instead of 21), and leaves the estimator guessing.',
-    slow: {
-      title: 'LOWER(email) = ...',
-      sql: `-- The index is on email, not on LOWER(email), so it can't be used.
-SELECT o.id, o.order_date, o.total
-FROM customers c JOIN orders o ON o.customer_id = c.id
-WHERE LOWER(c.email) = 'pendo.hassan1203@example.com';`,
-    },
-    fast: {
-      title: 'email = ...',
-      sql: `-- Emails are stored lower-case already: compare the column itself.
-SELECT o.id, o.order_date, o.total
-FROM customers c JOIN orders o ON o.customer_id = c.id
-WHERE c.email = 'pendo.hassan1203@example.com';`,
-    },
-    body: [
-      'customers has an index on email. A test of the column against a constant can probe that index: 3 touches for the probe and one per match.',
-      'LOWER(email) is a different expression. The index knows nothing about it, so every one of the 3,000 customers is read and lower-cased.',
-      'The estimate suffers too. There are no statistics for an expression, so the planner falls back to a fixed guess of 0.5% of rows (15 customers) for the equality. Real databases fix both problems with an index on the expression; here the fix is to compare the column directly.',
-    ],
+    title: 'Admissions per year',
+    db: 'hospital',
+    sql: `SELECT strftime('%Y', admission_date) AS year,
+       COUNT(*) AS admissions
+FROM admissions
+GROUP BY 1
+ORDER BY 1;`,
   },
   {
-    id: 'correlation',
-    title: '3. Correlated columns that fool the estimator',
-    lede: 'Nairobi is in Kenya, Kenya uses KES, and all of it is East Africa. The planner multiplies the four selectivities as if they were independent, and guesses 16 customers instead of 393.',
-    slow: {
-      title: 'Independence assumed',
-      sql: `DROP STATISTICS ON customers;
-SELECT p.category, COUNT(*)
-FROM customers c
-JOIN orders o       ON o.customer_id = c.id
-JOIN order_items oi ON oi.order_id = o.id
-JOIN products p     ON p.id = oi.product_id
-WHERE c.city = 'Nairobi' AND c.country = 'Kenya'
-  AND c.currency = 'KES' AND c.region = 'East Africa'
-GROUP BY p.category;`,
-    },
-    fast: {
-      title: 'With dependency statistics',
-      sql: `CREATE STATISTICS ON customers (city, country, currency, region);
-SELECT p.category, COUNT(*)
-FROM customers c
-JOIN orders o       ON o.customer_id = c.id
-JOIN order_items oi ON oi.order_id = o.id
-JOIN products p     ON p.id = oi.product_id
-WHERE c.city = 'Nairobi' AND c.country = 'Kenya'
-  AND c.currency = 'KES' AND c.region = 'East Africa'
-GROUP BY p.category;`,
-    },
-    body: [
-      'Each predicate alone is estimated well: about 13% of customers live in Nairobi and about a quarter are in Kenya. Multiplying four such fractions assumes the columns are unrelated, which here they are not: the city decides the other three.',
-      'The 25x underestimate flows up the tree. Every join above the scan inherits it, so the planner believes about 500 order items will reach the products table and probes its primary key for each one. In fact 11,000 arrive, and the index nested loop does 44,000 touches.',
-      'CREATE STATISTICS measures functional dependencies between the columns (city determines country with degree 1.0). The estimator then uses PostgreSQL\u2019s dependency formula instead of plain multiplication, the estimate becomes exact, and the plan switches to a hash join on products.',
-    ],
+    title: 'One patient\u2019s stays (index lookup)',
+    db: 'hospital',
+    sql: `SELECT * FROM admissions
+WHERE patient_id = 1200;`,
   },
 ];
