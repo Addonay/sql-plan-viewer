@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Engine (Zig)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Zig 0.17.1
+        run: python -m pip install ziglang==0.17.1 && echo "ZIG=python -m ziglang" >> "$GITHUB_ENV"
+      - name: Unit and end-to-end tests
+        working-directory: engine
+        run: $ZIG build test --summary all
+      - name: Results match SQLite under every planner setting
+        working-directory: engine
+        run: $ZIG build -Doptimize=fast && python ../scripts/compare_sqlite.py
+      - name: Committed WebAssembly matches the source
+        working-directory: engine
+        run: |
+          $ZIG build wasm
+          if ! cmp -s zig-out/wasm/sqlpv.wasm ../web/public/sqlpv.wasm; then
+            echo "web/public/sqlpv.wasm is stale: run 'npm run wasm' in web/ and commit it" >&2
+            exit 1
+          fi
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - name: Typecheck and build
+        run: npm run build
+        working-directory: web
+      - name: Record demo (screenshots and GIF)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          node scripts/record-demo.mjs "$RUNNER_TEMP/demo"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo
+          path: ${{ runner.temp }}/demo
+          retention-days: 14

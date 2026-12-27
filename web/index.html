@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>sql-plan-viewer: watch a query planner think</title>
+    <meta name="description" content="A small SQL engine in Zig, compiled to WebAssembly, that draws every query plan with the planner's estimates next to the rows it actually touched." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23101418'/><circle cx='16' cy='8' r='4' fill='%23f7b955'/><circle cx='9' cy='23' r='4' fill='%236fd3a8'/><circle cx='23' cy='23' r='4' fill='%23ff7a7a'/><path d='M16 12 9 19M16 12l7 7' stroke='%23c8d1da' stroke-width='2'/></svg>" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <h1>sql-plan-viewer</h1>
+        <p>A SQL engine in Zig, running in your browser as WebAssembly. Every query draws its plan, the planner's guesses, and the rows it really touched.</p>
+      </div>
+      <nav>
+        <a href="#explainer" class="nav-link">Three slow queries</a>
+        <a href="https://github.com/Addonay/sql-plan-viewer" class="nav-link" target="_blank" rel="noopener">Source</a>
+      </nav>
+    </header>
+
+    <main class="layout">
+      <section class="left">
+        <div class="panel editor-panel">
+          <div class="panel-head">
+            <h2>Query</h2>
+            <select id="examples" aria-label="Example queries"></select>
+          </div>
+          <textarea id="sql" spellcheck="false" aria-label="SQL"></textarea>
+          <div class="toggles" id="toggles" aria-label="Planner settings"></div>
+          <div class="actions">
+            <button id="run" class="primary">Run <kbd>Ctrl ↵</kbd></button>
+            <button id="explain">Explain only</button>
+            <span id="status" class="status" role="status"></span>
+          </div>
+          <div id="log" class="log"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Tables and statistics</h2><button id="reset" class="ghost">Reload sample data</button></div>
+          <div id="catalog" class="catalog"></div>
+        </div>
+      </section>
+
+      <section class="right">
+        <div class="summary" id="summary"></div>
+        <div class="panel plan-panel">
+          <div class="panel-head">
+            <h2>Plan</h2>
+            <div class="legend">
+              <span><i class="sw est"></i>estimated</span>
+              <span><i class="sw act"></i>actual</span>
+              <span><i class="dot good"></i>within 2×</span>
+              <span><i class="dot warn"></i>2–10×</span>
+              <span><i class="dot bad"></i>over 10× off</span>
+              <button id="fit" class="ghost">Fit</button>
+            </div>
+          </div>
+          <div id="plan" class="plan"></div>
+          <aside id="inspector" class="inspector" hidden></aside>
+        </div>
+        <div class="panel">
+          <div class="tabs" role="tablist">
+            <button role="tab" data-tab="results" class="active">Results</button>
+            <button role="tab" data-tab="search">Join search</button>
+            <button role="tab" data-tab="howto">How to read this</button>
+          </div>
+          <div id="tab-results" class="tab"></div>
+          <div id="tab-search" class="tab" hidden></div>
+          <div id="tab-howto" class="tab prose" hidden>
+            <p><b>Rows</b> compares what the planner expected an operator to produce with what it produced. The badge shows how many times off the estimate was (the "q-error"). Bad estimates low in the tree are the usual cause of bad plans above them.</p>
+            <p><b>Cost</b> is the planner's prediction of <i>row touches</i>: rows read from a table, pairs compared in a nested loop, rows hashed and probed in a hash join (hashing counts double), 3 per index probe plus 1 per index match, and comparisons in a sort. <b>Work</b> is the same thing, counted by the executor while the query ran. Both are totals for the operator and everything below it, so the root shows the whole query.</p>
+            <p>Under an <b>Index Nested Loop</b>, the inner index scan runs once per outer row. Its numbers are totals over all of those probes.</p>
+            <p>Settings work like PostgreSQL's: turning a method off doesn't forbid it, it adds a huge cost so the planner only uses it when nothing else can run the query. Queries stop after 10 million row touches so a terrible plan can't freeze the tab.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <section id="explainer" class="explainer">
+      <h2>Three classic slow queries</h2>
+      <p class="intro">Each one runs on the sample shop database below. Load the slow version, then the fixed one, and compare the plans.</p>
+      <div id="chapters" class="chapters"></div>
+    </section>
+
+    <footer class="foot">
+      Built with Zig 0.17 (engine, compiled to WebAssembly), TypeScript and D3. The sample data is generated: 3,000 customers, 400 products, 30,000 orders and about 90,000 order items.
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

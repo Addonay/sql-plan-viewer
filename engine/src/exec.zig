@@ -12,7 +12,7 @@ const Node = planner.Node;
 pub const Error = error{ OutOfMemory, WorkBudgetExceeded, EvalError };
 
 /// Queries stop after this many row touches so a bad plan can't freeze the tab.
-pub const DEFAULT_WORK_BUDGET: u64 = 40_000_000;
+pub const DEFAULT_WORK_BUDGET: u64 = 10_000_000;
 const PROBE: u64 = @intFromFloat(planner.INDEX_PROBE_COST);
 const HASH_BUILD: u64 = @intFromFloat(planner.HASH_BUILD_COST);
 
@@ -219,6 +219,7 @@ const Op = struct {
     cand: []const u32 = &.{},
     cur: ?[]Value = null,
     rows: std.ArrayList([]Value) = .empty,
+    build_keys: std.ArrayList([]Value) = .empty,
 
     // hash join
     heads: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -226,6 +227,7 @@ const Op = struct {
     chain_pos: u32 = std.math.maxInt(u32),
     probe_keys: []Value = &.{},
 
+    scratch: []Value = &.{},
     emitted: u64 = 0,
     skipped: u64 = 0,
     seen: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
@@ -261,11 +263,14 @@ pub const Executor = struct {
         return op;
     }
 
-    fn concat(x: *Executor, a: []const Value, b: []const Value) Error![]Value {
-        const out = try x.arena.alloc(Value, a.len + b.len);
-        @memcpy(out[0..a.len], a);
-        @memcpy(out[a.len..], b);
-        return out;
+    /// Builds the joined row in a reusable buffer and only copies it out when it
+    /// passes the join's predicates, so rejected pairs cost no memory.
+    fn tryJoin(x: *Executor, op: *Op, a: []const Value, b: []const Value) Error!?[]Value {
+        if (op.scratch.len != a.len + b.len) op.scratch = try x.arena.alloc(Value, a.len + b.len);
+        @memcpy(op.scratch[0..a.len], a);
+        @memcpy(op.scratch[a.len..], b);
+        if (!try passes(x.arena, op.node.filters, op.scratch)) return null;
+        return try x.arena.dupe(Value, op.scratch);
     }
 
     fn evalKeys(x: *Executor, keys: []const *Expr, row: []const Value) Error![]Value {
@@ -340,8 +345,7 @@ pub const Executor = struct {
                         const r = op.rows.items[op.pos];
                         op.pos += 1;
                         try x.charge(n, 1);
-                        const joined = try x.concat(op.cur.?, r);
-                        if (try passes(x.arena, n.filters, joined)) return emit(n, joined);
+                        if (try x.tryJoin(op, op.cur.?, r)) |joined| return emit(n, joined);
                     }
                 }
             },
@@ -355,6 +359,7 @@ pub const Executor = struct {
                         if (keysHaveNull(ks)) continue;
                         const id: u32 = @intCast(op.rows.items.len);
                         try op.rows.append(x.arena, r);
+                        try op.build_keys.append(x.arena, ks);
                         const h = val.hashRow(ks);
                         const gop = try op.heads.getOrPut(x.arena, h);
                         try op.chain.append(x.arena, if (gop.found_existing) gop.value_ptr.* else NONE);
@@ -367,10 +372,8 @@ pub const Executor = struct {
                         op.chain_pos = op.chain.items[id];
                         try x.charge(n, 1);
                         const r = op.rows.items[id];
-                        const rk = try x.evalKeys(n.right_keys, r);
-                        if (!keysEql(op.probe_keys, rk)) continue;
-                        const joined = try x.concat(op.cur.?, r);
-                        if (try passes(x.arena, n.filters, joined)) return emit(n, joined);
+                        if (!keysEql(op.probe_keys, op.build_keys.items[id])) continue;
+                        if (try x.tryJoin(op, op.cur.?, r)) |joined| return emit(n, joined);
                     }
                     const l = try x.next(op.left.?) orelse {
                         op.done = true;
@@ -400,8 +403,7 @@ pub const Executor = struct {
                         if (!val.eql(row[n.index_col], op.probe_keys[0], false)) continue;
                         if (!try passes(x.arena, inner.filters, row)) continue;
                         inner.actual_rows += 1;
-                        const joined = try x.concat(op.cur.?, row);
-                        if (try passes(x.arena, n.filters, joined)) return emit(n, joined);
+                        if (try x.tryJoin(op, op.cur.?, row)) |joined| return emit(n, joined);
                     }
                     const l = try x.next(op.left.?) orelse {
                         op.done = true;

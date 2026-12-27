@@ -27,7 +27,8 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wasm.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            .optimize = if (optimize == .debug) .small else optimize,
+            .optimize = if (optimize == .debug) .fast else optimize,
+            .strip = true,
         }),
     });
     wasm.entry = .disabled;

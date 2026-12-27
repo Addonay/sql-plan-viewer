@@ -1,0 +1,23 @@
+{
+  "name": "sql-plan-viewer-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "wasm": "cd ../engine && zig build wasm -Doptimize=fast && cp zig-out/wasm/sqlpv.wasm ../web/public/sqlpv.wasm",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "demo": "node scripts/record-demo.mjs"
+  },
+  "devDependencies": {
+    "@types/d3": "^7.4.3",
+    "playwright": "^1.66.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  },
+  "dependencies": {
+    "d3": "^7.9.2"
+  }
+}
