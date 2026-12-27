@@ -1,0 +1,110 @@
+{
+  "errors": [],
+  "report": [
+    {
+      "name": "bad-join-order-slow",
+      "steps": "5 steps",
+      "status": "3,697 rows returned",
+      "estimates": "3 estimates off by 10× or more · 381,744 row touches",
+      "guided": "Guided example 1 of 3 Bad join order The statistics on customers are from when the table held 400 rows, almost all in Germany. The planner expects 37,800 German customers; 1,312 match. Expecting so many, it reads all 30,000 orders and all 120,130 items instead of looking up the few it needs. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 81.4% fewer Slow 381,744 Fixed 71,141"
+    },
+    {
+      "name": "schema-stale",
+      "steps": "5 steps",
+      "status": "3,697 rows returned",
+      "estimates": "3 estimates off by 10× or more · 381,744 row touches",
+      "guided": "Guided example 1 of 3 Bad join order The statistics on customers are from when the table held 400 rows, almost all in Germany. The planner expects 37,800 German customers; 1,312 match. Expecting so many, it reads all 30,000 orders and all 120,130 items instead of looking up the few it needs. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 81.4% fewer Slow 381,744 Fixed 71,141"
+    },
+    {
+      "name": "bad-join-order-fixed",
+      "steps": "5 steps",
+      "status": "3,697 rows returned",
+      "estimates": "All estimates within 10× · 71,141 row touches",
+      "guided": "Guided example 1 of 3 Bad join order Fresh statistics put the estimate at exactly 1,312. The planner now starts from those customers, looks up their 926 orders by index, and fetches only the 3,697 items in them. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 81.4% fewer Slow 381,744 Fixed 71,141"
+    },
+    {
+      "name": "hidden-index-slow",
+      "steps": "5 steps",
+      "status": "1,327 rows returned",
+      "estimates": "4 estimates off by 10× or more · 31,678 row touches",
+      "guided": "Guided example 2 of 3 A hidden index Extracting the year hides admission_date from its index, and the planner can only guess how many rows match. It expects 85 admissions, finds 1,327, and reads all 17,000 to get them. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 36.9% fewer Slow 31,678 Fixed 19,990"
+    },
+    {
+      "name": "hidden-index-fixed",
+      "steps": "5 steps",
+      "status": "1,327 rows returned",
+      "estimates": "All estimates within 10× · 19,990 row touches",
+      "guided": "Guided example 2 of 3 A hidden index A plain date range can use the admission_date index and its histogram. The planner expects 1,360 admissions, close to the real 1,327, and reads only those. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 36.9% fewer Slow 31,678 Fixed 19,990"
+    },
+    {
+      "name": "duplicate-rows-slow",
+      "steps": "4 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 690,650 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows The query needs one row per order, but the join makes one row per item: 120,130 of them. DISTINCT then throws away 90,130 duplicates to get back to 30,000 orders. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "duplicate-rows-fixed",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "inspector",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "results",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "examples-menu",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "schema",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "database-menu",
+      "steps": "3 steps",
+      "status": "30,000 rows returned",
+      "estimates": "All estimates within 10× · 300,000 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows EXISTS stops at the first qualifying item for each order, so each order comes out once and there is nothing to remove. Every check is a single index lookup. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "more-query",
+      "steps": "1 step",
+      "status": "1 row returned",
+      "estimates": "1 estimate off by 10× or more · 9 row touches",
+      "guided": "Guided example 3 of 3 Duplicate rows You’re running your own query now. Pick Slow or Fixed above the plan to go back to this example. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "error",
+      "steps": "",
+      "status": "no column named 'nope'",
+      "estimates": "",
+      "guided": "Guided example 3 of 3 Duplicate rows You’re running your own query now. Pick Slow or Fixed above the plan to go back to this example. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    },
+    {
+      "name": "narrow",
+      "steps": "",
+      "status": "no column named 'nope'",
+      "estimates": "",
+      "guided": "Guided example 3 of 3 Duplicate rows You’re running your own query now. Pick Slow or Fixed above the plan to go back to this example. Row touches Every row read, pair compared, row hashed or probed, and sort comparison while the query ran. A row fetched through an index counts 4, like a random page read. 56.6% fewer Slow 690,650 Fixed 300,000"
+    }
+  ]
+}
